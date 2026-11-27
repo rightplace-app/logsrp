@@ -1,0 +1,234 @@
+{
+  "schemaVersion": 2,
+  "runtime": "portable",
+  "id": "@rightplace/logs",
+  "version": "0.2.0",
+  "package": {
+    "sdkVersion": "^0.1.0",
+    "minHostVersion": "1.0.0-rc.20",
+    "publisher": {
+      "name": "RightPlace"
+    },
+    "requiresPlatformApi": {
+      "methods": 1
+    }
+  },
+  "name": "Logs",
+  "author": "RightPlace Team",
+  "icon": "ScrollText",
+  "color": "#64748b",
+  "category": "Operations",
+  "description": "Log viewer with virtualized rendering. Reads remote files (WP plugin) or local discovered sources, supports filtering + search, manual entry capture, and live tail.",
+  "agent_instruction": "Structured log resource. Use this applet when the user asks to capture, browse, filter, or tail log entries. The applet aggregates multiple log sources per resource (local files, HTTP/API endpoints, and remote WordPress error logs). Read-only verbs: `@rightplace/logs.discoverSources` (scan the host for candidate log files). Mutating verbs are routed through generic resource commands (cmd_update_resource) by the panel UI; agents should not invoke those directly. Remote WordPress log reads use the authenticated WordPress applet method bridge and are not exposed as a separate logs agent tool.",
+  "maturity": "stable",
+  "published": true,
+  "defaultTabType": "logs",
+  "resourceTypes": [
+    "logs"
+  ],
+  "scopes": [
+    "logs:read",
+    "logs:write",
+    "methods:invoke",
+    "events:emit",
+    "system:sidecar",
+    "filesystem:read",
+    "resources:read"
+  ],
+  "categories": [
+    {
+      "id": "sources",
+      "label": "Sources"
+    },
+    {
+      "id": "system",
+      "label": "System"
+    },
+    {
+      "id": "events",
+      "label": "Events"
+    }
+  ],
+  "methods": [
+    {
+      "name": "@rightplace/logs.health",
+      "category": "system",
+      "permission": "logs:read",
+      "defaultEnabled": true,
+      "description": "Liveness probe for logs sidecar registration. Returns ok + applet id + sidecar pid + node version + timestamp. No params required.",
+      "handler": "backend",
+      "paramsSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "returnsSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true
+          },
+          "appletId": {
+            "type": "string"
+          },
+          "pid": {
+            "type": "integer"
+          },
+          "nodeVersion": {
+            "type": "string"
+          },
+          "serverTs": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "appletId",
+          "pid",
+          "nodeVersion",
+          "serverTs"
+        ],
+        "additionalProperties": false
+      },
+      "tags": [
+        "kind:getter",
+        "safety:read-only",
+        "metadata",
+        "health"
+      ]
+    },
+    {
+      "name": "@rightplace/logs.getResourceContext",
+      "category": "system",
+      "permission": "logs:read",
+      "defaultEnabled": true,
+      "description": "Custom `rprp context resource` body for a logs resource — entry count + per-source breakdown.",
+      "handler": "backend",
+      "paramsSchema": {
+        "type": "object",
+        "properties": {
+          "resourceId": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "folderPath": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "resourceId"
+        ],
+        "additionalProperties": false
+      },
+      "returnsSchema": {
+        "type": "object",
+        "properties": {
+          "markdown": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "markdown"
+        ],
+        "additionalProperties": false
+      },
+      "tags": [
+        "kind:getter",
+        "safety:read-only",
+        "metadata",
+        "context"
+      ]
+    },
+    {
+      "name": "@rightplace/logs.discoverSources",
+      "category": "sources",
+      "permission": "logs:read",
+      "defaultEnabled": true,
+      "description": "Scan well-known log paths and return existing candidates grouped by category.",
+      "handler": "backend",
+      "paramsSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": true
+      },
+      "returnsSchema": {
+        "type": "array",
+        "items": {}
+      },
+      "tags": [
+        "kind:getter",
+        "safety:read-only",
+        "metadata"
+      ],
+      "scope": "global"
+    }
+  ],
+  "tools": [
+    "@rightplace/logs.health",
+    "@rightplace/logs.discoverSources"
+  ],
+  "toolVersion": "2026-05-08-200000",
+  "events": {
+    "publishes": [],
+    "subscribes": [
+      "resource-updated"
+    ]
+  },
+  "outboundUrl": [],
+  "folderTemplate": "rightplace/logs/{slug}",
+  "addForm": {
+    "fields": [
+      {
+        "id": "name-env",
+        "type": "rp-name-env",
+        "key": "_meta",
+        "label": ""
+      }
+    ]
+  },
+  "frontend": {
+    "entry": "dist/index.js",
+    "mount": "mount"
+  },
+  "widgetPanels": [
+    {
+      "id": "logs-widget",
+      "label": "Logs",
+      "iconName": "ScrollText",
+      "matchType": "logs",
+      "exportName": "WidgetPanel",
+      "order": 50
+    }
+  ],
+  "skills": [
+    {
+      "id": "append-log-entry",
+      "title": "Append Log Entry",
+      "description": "Add a new entry to a logs resource — pointing the resource at a local log file, an HTTP/API endpoint, or a remote WordPress error log via the wired plugin.",
+      "path": "skills/append-log-entry.md",
+      "requires": [
+        {
+          "method": "@rightplace/logs.discoverSources"
+        }
+      ]
+    },
+    {
+      "id": "browse-log-history",
+      "title": "Browse Log History",
+      "description": "Inspect the entries inside a logs resource without streaming live tail. Use when the user wants a snapshot of \"what's being watched\", not the lines themselves.",
+      "path": "skills/browse-log-history.md",
+      "requires": []
+    }
+  ],
+  "portable": {
+    "profile": "portable-wasm-v1",
+    "methodsEntry": "dist/methods.wasm",
+    "commands": [
+      "cmd_fs_stat",
+      "cmd_get_resource"
+    ]
+  }
+}
