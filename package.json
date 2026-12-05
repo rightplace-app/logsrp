@@ -1,8 +1,50 @@
 {
-  "name": "@rightplace-internal/logs-development",
+  "name": "@rightplace-app/logs",
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@10.21.0",
   "scripts": {
-    "dev": "rprp applet dev"
+    "build": "vite build",
+    "dev": "rprp applet dev .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@rightplace/applet-host-compat": "link:../../rightplace-project/packages/applet-host-compat",
+    "@rightplace/applet-sdk": "link:../../rightplace-project/apps/rightplace-applet-sdk",
+    "@rightplace/ui": "link:../../rightplace-project/packages/ui",
+    "@tanstack/react-virtual": "3.13.18",
+    "jotai": "2.19.1",
+    "lucide-react": "0.563.0",
+    "react": "19.2.4",
+    "react-dom": "19.2.4"
+  },
+  "devDependencies": {
+    "@rightplace/applet-build": "link:../../rightplace-project/apps/rightplace-applet-build",
+    "@types/node": "25.5.2",
+    "@types/react": "19.2.10",
+    "@types/react-dom": "19.2.3",
+    "@vitejs/plugin-react": "4.7.0",
+    "jsdom": "25.0.1",
+    "typescript": "5.9.3",
+    "vite": "5.4.21",
+    "vitest": "2.1.9"
+  },
+  "pnpm": {
+    "overrides": {
+      "@tanstack/react-virtual": "3.13.18",
+      "@types/node": "25.5.2",
+      "@types/react": "19.2.10",
+      "@types/react-dom": "19.2.3",
+      "@vitejs/plugin-react": "4.7.0",
+      "jotai": "2.19.1",
+      "lucide-react": "0.563.0",
+      "react": "19.2.4",
+      "react-dom": "19.2.4",
+      "typescript": "5.9.3",
+      "vite": "5.4.21",
+      "vitest": "2.1.9",
+      "rollup": "4.57.0"
+    }
   }
 }
