@@ -3,9 +3,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { ConfirmProvider, ToastProvider } from "@rightplace/ui";
 import type { AppletCtx } from "@rightplace/applet-sdk/v2";
 import App from "./App";
-import { setViewStateBackend } from "@rightplace/applet-host-compat/compat/useViewState";
-import { TabParamsProvider } from "@rightplace/applet-host-compat/compat/useTabParams";
-import { AppletCtxProvider } from "@rightplace/applet-host-compat/compat/appletCtx";
+import WidgetPanel from "./components/WidgetPanel.js";
+import { setViewStateBackend } from "./compat/useViewState.js";
+import { TabParamsProvider } from "./compat/useTabParams.js";
+import { AppletCtxProvider } from "./compat/appletCtx.js";
 
 const APPLET_ID = "@rightplace/logs";
 
@@ -26,6 +27,13 @@ export function mount(container: HTMLElement, ctx: MountCtxLike): MountReturn {
   // Host-managed tabs — render nothing; the host's own section handles it.
   if (ctx.tabPath === "settings" || ctx.tabPath === "agent" || ctx.tabPath === "automate") {
     return { unmount: () => {} };
+  }
+
+  // The side panel: this page mounted again with tabPath "panel/logs-widget" (all-Applets plan T1).
+  if (ctx.tabPath === "panel/logs-widget") {
+    const panelRoot: Root = createRoot(container);
+    panelRoot.render(createElement(WidgetPanel));
+    return { unmount: () => panelRoot.unmount() };
   }
 
   const onUnhandled = (e: PromiseRejectionEvent) => {

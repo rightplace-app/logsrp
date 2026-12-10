@@ -29,13 +29,9 @@ fn every_declared_method_is_exported() {
 }
 
 #[test]
-fn declared_commands_match_the_calls_made() {
+fn no_command_bridge_is_declared() {
     let manifest: Value = serde_json::from_str(include_str!("../../applet.json")).unwrap();
-    let mut declared: Vec<&str> = manifest["portable"]["commands"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
-    declared.sort();
-    assert_eq!(declared, ["cmd_fs_stat", "cmd_get_resource"]);
-    let scopes: Vec<&str> = manifest["scopes"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect();
-    assert!(scopes.contains(&"filesystem:read"));
+    assert!(manifest["portable"].get("commands").is_none());
 }
 
 #[test]
@@ -51,15 +47,16 @@ fn replays_every_recorded_typescript_case() {
         let queue = Rc::new(RefCell::new(replies.into_iter()));
         let (seen_in, queue_in) = (seen.clone(), queue.clone());
         set_op_handler(move |op, params| {
-            assert_eq!(op, "core.invoke");
-            if params["cmd"] == "cmd_fs_stat" {
+            if op == "logFiles.exists" {
                 // The recorded TypeScript call is `fs.access(path)`.
-                let path = params["args"]["path"].as_str().unwrap();
-                assert_eq!(params["args"]["basePath"], dirname(path));
-                assert_eq!(params["args"].as_object().unwrap().len(), 2);
+                let path = params["path"].as_str().unwrap();
+                assert_eq!(params.as_object().unwrap().len(), 1);
                 seen_in.borrow_mut().push(json!({ "fsAccess": path }));
-                return if present.contains(path) { Ok(json!({ "size": 1, "isDir": false })) } else { Err(("failed".into(), "Cannot stat file".into())) };
+                return Ok(json!(present.contains(path)));
             }
+            // `resources.get` replaced `cmd_get_resource` with the same id; the recordings keep the old name.
+            assert_eq!(op, "resources.get");
+            let params = json!({ "cmd": "cmd_get_resource", "args": { "id": params["id"] } });
             seen_in.borrow_mut().push(json!({ "cmd": params["cmd"], "args": params["args"] }));
             match queue_in.borrow_mut().next() {
                 Some(reply) if reply.get("err").is_some() => Err(("failed".into(), reply["err"].as_str().unwrap().into())),
@@ -104,9 +101,3 @@ fn health_matches_the_documented_shape() {
     assert_eq!(anon["appletId"], APPLET_ID);
 }
 
-#[test]
-fn dirname_of_the_fixed_candidates() {
-    assert_eq!(dirname("/var/log/system.log"), "/var/log");
-    assert_eq!(dirname("/usr/local/var/log/nginx/access.log"), "/usr/local/var/log/nginx");
-    assert_eq!(dirname("/x"), "/");
-}

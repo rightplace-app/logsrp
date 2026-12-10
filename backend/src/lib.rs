@@ -25,11 +25,7 @@ rp_applet_guest::methods! {
     health => health,
     getResourceContext => get_resource_context,
     discoverSources => discover_sources,
-}
-
-/// `ctx.invoke(cmd, args)` of the Node sidecar.
-fn invoke(ctx: &Ctx, cmd: &str, args: Value) -> R {
-    Ok(ctx.op("core.invoke", json!({ "cmd": cmd, "args": args }))?)
+    wordpressRequest => wordpress_request,
 }
 
 fn health(ctx: &Ctx, params: Value) -> R {
@@ -69,7 +65,7 @@ fn get_resource_context(ctx: &Ctx, params: Value) -> R {
     let mut entries: Vec<Value> = Vec::new();
     let mut resource_name: Option<Value> = None;
 
-    match invoke(ctx, "cmd_get_resource", json!({ "id": resource_id })) {
+    match ctx.op("resources.get", json!({ "id": resource_id })).map_err(rp_applet_guest::MethodError::from) {
         Ok(row) => {
             if truthy(&row) {
                 if truthy(prop(&row, "name")) {
@@ -153,12 +149,21 @@ const CANDIDATES: [(&str, &str, &[&str]); 7] = [
     ("web-server", "Apache Error", &["/var/log/apache2/error.log", "/var/log/httpd/error_log"]),
 ];
 
-/// `dirname` of an absolute POSIX path.
-fn dirname(path: &str) -> &str {
-    match path.rfind('/') {
-        Some(0) | None => "/",
-        Some(i) => &path[..i],
-    }
+/// `wordpressRequest { wpResourceId, func, params }`: the page's WordPress log reads
+/// (`detectLogPath`, `getErrorLogContent`) through the WordPress Applet's
+/// `@rightplace/wp-core.apiRequest`, on that site's Resource (declared in `uses`).
+fn wordpress_request(ctx: &Ctx, params: Value) -> R {
+    let mut args = Shape::new(&params, "params")?;
+    let wp_resource_id = args.string("wpResourceId")?;
+    let func = args.string("func")?;
+    let call_params = params.get("params").cloned().unwrap_or_else(|| json!({}));
+    Ok(ctx.op(
+        "methods.invoke",
+        json!({
+            "name": "@rightplace/wp-core.apiRequest",
+            "params": { "resourceId": wp_resource_id, "func": func, "params": call_params },
+        }),
+    )?)
 }
 
 fn discover_sources(ctx: &Ctx, params: Value) -> R {
@@ -168,7 +173,7 @@ fn discover_sources(ctx: &Ctx, params: Value) -> R {
     for (group, label, paths) in CANDIDATES {
         for path in paths {
             // fs.access(path): any failure means the candidate is not present.
-            if invoke(ctx, "cmd_fs_stat", json!({ "path": path, "basePath": dirname(path) })).is_ok() {
+            if ctx.op("logFiles.exists", json!({ "path": path })).ok().and_then(|v| v.as_bool()) == Some(true) {
                 sources.push(json!({ "group": group, "label": label, "path": path }));
                 break;
             }

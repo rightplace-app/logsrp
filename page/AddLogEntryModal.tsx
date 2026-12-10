@@ -1,5 +1,4 @@
 import { useState, useEffect, useCallback } from "react";
-import { hostInvoke, hostDialogOpen } from "@rightplace/applet-host-compat/host-invoke";
 import {
   Modal,
   Button,
@@ -30,9 +29,9 @@ import {
   CircleCheck,
   GalleryVerticalEnd,
 } from "lucide-react";
-import { pathBasename } from "@/lib/pathUtils";
+import { pathBasename } from "./compat/pathUtils.js";
 import { invokeWordPressApi } from "./lib/wpApi.js";
-import { useAppletCtx } from "@rightplace/applet-host-compat/compat/appletCtx";
+import { useAppletCtx } from "./compat/appletCtx.js";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -185,7 +184,7 @@ export default function AddLogEntryModal({
     // Scan for log sources
     let cancelled = false;
     setScanning(true);
-    hostInvoke<DiscoveredLogSource[]>("cmd_discover_log_sources")
+    (appletCtx.sdk.logFiles?.discover() ?? Promise.resolve([])).then((rows) => rows as unknown as DiscoveredLogSource[])
       .then((sources) => {
         if (!cancelled) setDiscovered(sources);
       })
@@ -200,7 +199,7 @@ export default function AddLogEntryModal({
     return () => {
       cancelled = true;
     };
-  }, [open]);
+  }, [open, appletCtx]);
 
   // ── Load WP resources when WordPress tab is activated ──────────────
 
@@ -213,10 +212,10 @@ export default function AddLogEntryModal({
     // Get the project ID for this log resource, then list WP resources in same project
     (async () => {
       try {
-        const logResource = await hostInvoke<{ projectId: string } | null>("cmd_get_resource", { id: resourceId });
+        const logResource = (await appletCtx.sdk.resources!.get(resourceId)) as { projectId: string } | null;
         if (cancelled || !logResource) return;
 
-        const resources = await hostInvoke<WpResource[]>("cmd_list_resources", { projectId: logResource.projectId });
+        const resources = (await appletCtx.sdk.resources!.list(logResource.projectId)) as unknown as WpResource[];
         if (cancelled) return;
 
         const wpRes = resources.filter((r) => r.resourceType === "wordpress");
@@ -288,7 +287,7 @@ export default function AddLogEntryModal({
     if (!open || !wpOnly || !wpResourceId) return;
 
     let cancelled = false;
-    hostInvoke<{ projectId: string; configJson: string } | null>("cmd_get_resource", { id: wpResourceId })
+    (appletCtx.sdk.resources!.get(wpResourceId) as Promise<{ projectId: string; configJson: string } | null>)
       .then(async (res) => {
         if (cancelled || !res) return;
 
@@ -299,7 +298,7 @@ export default function AddLogEntryModal({
           if (cfg.hostUrl) setWpSiteUrl(url);
         } catch {}
 
-        const projects = await hostInvoke<{ id: string; name: string }[]>("cmd_list_projects");
+        const projects = (await appletCtx.sdk.projects!.list()) as unknown as { id: string; name: string }[];
         if (cancelled) return;
         const proj = projects.find((p) => p.id === res.projectId);
         if (proj) setWpProjectName(proj.name);
@@ -307,7 +306,7 @@ export default function AddLogEntryModal({
       .catch(() => {});
 
     return () => { cancelled = true; };
-  }, [open, wpOnly, wpResourceId]);
+  }, [open, wpOnly, wpResourceId, appletCtx]);
 
   // ── Path toggle ────────────────────────────────────────────────────
 
@@ -479,20 +478,18 @@ export default function AddLogEntryModal({
       // 2. Store credentials for API entries with auth
       for (const entry of stagedEntries) {
         if (entry._credential) {
-          const credKey = `logs:${resourceId}:${entry.id}`;
+          // Kept where Core's log stream reads it: logs:<resourceId>:<entryId>.
           if (entry._credential.authType === "api_key") {
-            await hostInvoke("cmd_store_db_credential", {
-              key: credKey,
-              provider: "logs",
+            await appletCtx.sdk.logFiles?.setSecret({
+              entryId: entry.id,
               authType: "api_key",
               label: entry.label,
               endpoint: entry.url || "",
               secret: entry._credential.apiKey || "",
             });
           } else if (entry._credential.authType === "basic") {
-            await hostInvoke("cmd_store_db_credential", {
-              key: credKey,
-              provider: "logs",
+            await appletCtx.sdk.logFiles?.setSecret({
+              entryId: entry.id,
               authType: "basic",
               label: entry.label,
               endpoint: entry.url || "",
@@ -515,12 +512,7 @@ export default function AddLogEntryModal({
 
       // 5. Update resource configJson
       const allEntries = [...existingEntries, ...newEntries];
-      await hostInvoke("cmd_update_resource", {
-        id: resourceId,
-        params: {
-          configJson: JSON.stringify({ entries: allEntries }),
-        },
-      });
+      await appletCtx.sdk.resources!.update(resourceId, { configJson: JSON.stringify({ entries: allEntries }) });
 
       // 6. Emit event
 
@@ -619,9 +611,8 @@ export default function AddLogEntryModal({
                       value={localPath}
                       onChange={setLocalPath}
                       onBrowse={async () => {
-                        const selected = await hostDialogOpen({
+                        const selected = await appletCtx.sdk.dialog?.openFile({
                           multiple: false,
-                          title: "Select log file",
                           filters: [
                             { name: "Log files", extensions: ["log", "txt", "out"] },
                             { name: "All files", extensions: ["*"] },

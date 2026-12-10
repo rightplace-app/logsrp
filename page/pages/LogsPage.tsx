@@ -12,10 +12,9 @@ import {
   tailingAtom,
   activeEntryIdAtom,
 } from "../state/atoms.js";
-import { hostInvoke, hostListen } from "@rightplace/applet-host-compat/host-invoke";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useTabParams } from "@/hooks/useTabParams";
-import { useAppletCtx } from "@rightplace/applet-host-compat/compat/appletCtx";
+import { useTabParams } from "../compat/useTabParams.js";
+import { useAppletCtx } from "../compat/appletCtx.js";
 import {
   Input,
   Button,
@@ -42,7 +41,6 @@ import {
   ClipboardCopy,
   ArrowDownToLine,
 } from "lucide-react";
-import { PaneFooterPortal } from "@/components/layout/PaneFooterPortal";
 import { invokeWordPressApi } from "../lib/wpApi.js";
 import AddLogEntryModal, { type LogEntry } from "../AddLogEntryModal";
 
@@ -511,7 +509,7 @@ export default function ResourceLogsPage() {
   const loadEntries = useCallback(() => {
     if (!resourceId) return;
     setLoadingEntries(true);
-    hostInvoke<{ configJson: string; resourceType: string; name: string } | null>("cmd_get_resource", { id: resourceId })
+    (ctx.sdk.resources!.get(resourceId) as Promise<{ configJson: string; resourceType: string; name: string } | null>)
       .then((resource) => {
         if (!resource) return;
         setResourceType(resource.resourceType);
@@ -588,13 +586,10 @@ export default function ResourceLogsPage() {
 
     const updated = currentEntries.filter((e) => e.id !== entryId);
     try {
-      await hostInvoke("cmd_update_resource", {
-        id: resourceId,
-        params: { configJson: JSON.stringify({ entries: updated }) },
-      });
+      await ctx.sdk.resources!.update(resourceId, { configJson: JSON.stringify({ entries: updated }) });
 
       if (entry.source === "api" && entry.authType && entry.authType !== "none") {
-        await hostInvoke("cmd_delete_credential", { key: `logs:${resourceId}:${entry.id}` }).catch(() => {});
+        await ctx.sdk.logFiles?.deleteSecret(entry.id).catch(() => {});
       }
 
       // Activity log — rule #4. Emit after the resource update + credential
@@ -646,31 +641,39 @@ export default function ResourceLogsPage() {
       streamParams.apiEntryId = activeEntry.id;
     }
 
-    hostInvoke("cmd_start_log_stream", streamParams)
-      .then(() => {
-        if (!cancelled) setConnected(true);
-      })
-      .catch((err) => {
-        console.error("[logs] Failed to start stream:", err);
-      });
-
-    const unlistenLines = hostListen<LogLine | LogLine[]>(`log-lines-${resourceId}`, (event) => {
-      if (cancelled) return;
-      const payload = event.payload;
-      if (Array.isArray(payload)) {
-        bufferRef.current.push(...payload);
-      } else {
-        bufferRef.current.push(payload);
-      }
-    });
-
-    const unlistenInitial = hostListen(`log-initial-done-${resourceId}`, () => {
-      if (!cancelled) {
-        setInitialDone(true);
-        // Set threshold so only lines after initial load are "new"
-        setNewLineThreshold(Date.now());
-      }
-    });
+    // Core's log stream for this Resource (ctx.sdk.logFiles, scope logs:read).
+    const { resourceId: _rid, ...source } = streamParams;
+    void _rid;
+    let stopListening: (() => void) | null = null;
+    const logFiles = ctx.sdk.logFiles;
+    if (logFiles) {
+      logFiles
+        .follow(
+          source,
+          (payload) => {
+            if (cancelled) return;
+            if (Array.isArray(payload)) bufferRef.current.push(...(payload as LogLine[]));
+            else bufferRef.current.push(payload as LogLine);
+          },
+          () => {
+            if (!cancelled) {
+              setInitialDone(true);
+              // Set threshold so only lines after initial load are "new"
+              setNewLineThreshold(Date.now());
+            }
+          },
+        )
+        .then((stop) => {
+          if (cancelled) stop();
+          else {
+            stopListening = stop;
+            setConnected(true);
+          }
+        })
+        .catch((err) => {
+          console.error("[logs] Failed to start stream:", err);
+        });
+    }
 
     flushTimerRef.current = setInterval(flushBuffer, FLUSH_INTERVAL_MS);
 
@@ -681,13 +684,12 @@ export default function ResourceLogsPage() {
         flushTimerRef.current = null;
       }
       bufferRef.current = [];
-      hostInvoke("cmd_stop_log_stream", { resourceId }).catch(() => {});
-      unlistenLines.then((fn) => fn());
-      unlistenInitial.then((fn) => fn());
+      void ctx.sdk.logFiles?.stop().catch(() => {});
+      stopListening?.();
       setConnected(false);
       setInitialDone(false);
     };
-  }, [resourceId, activeEntry, flushBuffer]);
+  }, [ctx, resourceId, activeEntry, flushBuffer]);
 
   // ── WordPress frontend polling ──────────────────────────────────────
 
@@ -710,7 +712,7 @@ export default function ResourceLogsPage() {
       if (cancelled) return;
       try {
         const resp = await invokeWordPressApi<{ result: { result: string; filePath?: string } }>(ctx, {
-          resourceId: activeEntry.wpResourceId,
+          resourceId: activeEntry.wpResourceId ?? "",
           func: "getErrorLogContent",
           params: { path: activeEntry.wpLogPath, type: "bottom", lines: 200 },
         });
@@ -1244,10 +1246,13 @@ export default function ResourceLogsPage() {
         </div>
       </div>
 
-      {/* Footer tunneled to global footer */}
-      <PaneFooterPortal
-        label={activeEntry?.label}
-        connectionInfo={
+      {/* Status row: a framed page draws its own footer. */}
+      <div
+        className="page-resource-logs__footer flex items-center justify-between gap-3 border-t border-border px-3"
+        style={{ height: "var(--toolbar-height, 32px)" }}
+      >
+        <span className="page-resource-logs__footer-left flex items-center gap-3 truncate">
+          {activeEntry?.label && <span className="page-resource-logs__footer-label truncate">{activeEntry.label}</span>}
           <span className="page-resource-logs__footer-status flex items-center gap-1">
             <Circle
               size={6}
@@ -1255,15 +1260,13 @@ export default function ResourceLogsPage() {
             />
             {connected ? "Live" : "Disconnected"}
           </span>
-        }
-        right={
-          <span className="page-resource-logs__footer-lines tabular-nums">
-            {filteredLines.length === lines.length
-              ? `${lines.length.toLocaleString()} lines`
-              : `${filteredLines.length.toLocaleString()} / ${lines.length.toLocaleString()} lines`}
-          </span>
-        }
-      />
+        </span>
+        <span className="page-resource-logs__footer-lines tabular-nums">
+          {filteredLines.length === lines.length
+            ? `${lines.length.toLocaleString()} lines`
+            : `${filteredLines.length.toLocaleString()} / ${lines.length.toLocaleString()} lines`}
+        </span>
+      </div>
 
       {/* Context menu */}
       <ContextMenu state={ctxMenu} onClose={() => setCtxMenu(null)} />

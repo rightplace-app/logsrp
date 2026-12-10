@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "runtime": "portable",
   "id": "@rightplace/logs",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "package": {
     "sdkVersion": "^0.1.0",
     "minHostVersion": "1.0.0-rc.20",
@@ -33,7 +33,12 @@
     "events:emit",
     "system:sidecar",
     "filesystem:read",
-    "resources:read"
+    "resources:read",
+    "resources:write",
+    "credentials:store",
+    "projects:read",
+    "fs:local:read",
+    "places:write"
   ],
   "categories": [
     {
@@ -164,6 +169,37 @@
         "metadata"
       ],
       "scope": "global"
+    },
+    {
+      "name": "@rightplace/logs.wordpressRequest",
+      "category": "sources",
+      "permission": "logs:read",
+      "defaultEnabled": true,
+      "description": "Calls a WordPress site's API function for this Logs Resource (error log path and content) through the WordPress Applet.",
+      "handler": "backend",
+      "paramsSchema": {
+        "type": "object",
+        "properties": {
+          "wpResourceId": {
+            "type": "string"
+          },
+          "func": {
+            "type": "string"
+          },
+          "params": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "wpResourceId",
+          "func"
+        ],
+        "additionalProperties": true
+      },
+      "returnsSchema": {},
+      "tags": [
+        "kind:action"
+      ]
     }
   ],
   "tools": [
@@ -199,7 +235,6 @@
       "label": "Logs",
       "iconName": "ScrollText",
       "matchType": "logs",
-      "exportName": "WidgetPanel",
       "order": 50
     }
   ],
@@ -225,10 +260,14 @@
   ],
   "portable": {
     "profile": "portable-wasm-v1",
-    "methodsEntry": "dist/methods.wasm",
-    "commands": [
-      "cmd_fs_stat",
-      "cmd_get_resource"
-    ]
-  }
+    "methodsEntry": "dist/methods.wasm"
+  },
+  "uses": [
+    {
+      "applet": "@rightplace/wp-core",
+      "methods": [
+        "apiRequest"
+      ]
+    }
+  ]
 }
