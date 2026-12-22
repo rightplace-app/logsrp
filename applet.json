@@ -38,7 +38,8 @@
     "credentials:store",
     "projects:read",
     "fs:local:read",
-    "places:write"
+    "places:write",
+    "network:http"
   ],
   "categories": [
     {
@@ -214,7 +215,9 @@
       "resource-updated"
     ]
   },
-  "outboundUrl": [],
+  "outboundUrl": [
+    "*"
+  ],
   "folderTemplate": "rightplace/logs/{slug}",
   "addForm": {
     "fields": [

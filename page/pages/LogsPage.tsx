@@ -1294,8 +1294,6 @@ export default function ResourceLogsPage() {
               console.warn("[logs] activity.log emit failed:", e),
             );
         }}
-        wpResourceId={isWordPress ? resourceId! : undefined}
-        wpResourceName={isWordPress ? resourceName : undefined}
       />
     </>
   );

@@ -1,36 +1,21 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useMemo } from "react";
 import {
   Modal,
   Button,
+  Checkbox,
   Input,
   Label,
-  Badge,
-  FilePathInput,
-  Tabs,
-  TabsList,
-  TabsTrigger,
-  TabsContent,
+  SearchInput,
+  SegmentedToggle,
   Select,
   SelectTrigger,
   SelectValue,
   SelectContent,
   SelectItem,
 } from "@rightplace/ui";
-import {
-  ScrollText,
-  Check,
-  Plus,
-  X,
-  Loader2,
-  Play,
-  Globe,
-  Unplug,
-  FileWarning,
-  CircleCheck,
-  GalleryVerticalEnd,
-} from "lucide-react";
-import { pathBasename } from "./compat/pathUtils.js";
-import { invokeWordPressApi } from "./lib/wpApi.js";
+import { FolderOpen, Globe, Loader2, Play, Plus, X } from "lucide-react";
+import { pathBasename, pathDirname } from "./compat/pathUtils.js";
+import { groupLogFiles, isAbsoluteLogPath, type DiscoveredLogSource } from "./lib/log-file-list.js";
 import { useAppletCtx } from "./compat/appletCtx.js";
 
 // ── Types ──────────────────────────────────────────────────────────────
@@ -38,6 +23,7 @@ import { useAppletCtx } from "./compat/appletCtx.js";
 export interface LogEntry {
   id: string;
   label: string;
+  /** "wordpress" entries are no longer added here; saved ones keep working. */
   source: "local" | "api" | "wordpress";
   filePath?: string;
   url?: string;
@@ -49,36 +35,19 @@ export interface LogEntry {
   wpLogPath?: string;
 }
 
-interface DiscoveredLogSource {
-  label: string;
-  icon: string;
-  paths: string[];
+interface ApiDraft {
+  url: string;
+  authType: "none" | "api_key" | "basic";
+  headerName: string;
+  apiKey: string;
+  username: string;
+  password: string;
+  pollInterval: string;
 }
 
-interface StagedEntry extends LogEntry {
-  _credential?: {
-    authType: string;
-    headerName?: string;
-    apiKey?: string;
-    username?: string;
-    password?: string;
-  };
-}
-
-interface WpResource {
-  id: string;
-  name: string;
-  resourceType: string;
-  configJson: string;
-}
-
-interface DetectedLogPath {
-  path: string;
-  source: string;
-  exists: boolean;
-  readable: boolean;
-  sizeFormatted?: string;
-  modified?: string;
+interface StagedEndpoint {
+  entry: LogEntry;
+  credential?: { authType: "api_key" | "basic"; secret: string };
 }
 
 interface AddLogEntryModalProps {
@@ -87,9 +56,43 @@ interface AddLogEntryModalProps {
   resourceId: string;
   existingEntries: LogEntry[];
   onEntriesAdded: (entries: LogEntry[]) => void;
-  /** When set, locks modal to WordPress-only mode for this resource */
-  wpResourceId?: string;
-  wpResourceName?: string;
+}
+
+const EMPTY_DRAFT: ApiDraft = {
+  url: "",
+  authType: "none",
+  headerName: "",
+  apiKey: "",
+  username: "",
+  password: "",
+  pollInterval: "30",
+};
+
+function stageEndpoint(draft: ApiDraft): StagedEndpoint | null {
+  const url = draft.url.trim();
+  if (!url) return null;
+  const entry: LogEntry = {
+    id: crypto.randomUUID(),
+    label: url,
+    source: "api",
+    url,
+    authType: draft.authType === "none" ? undefined : draft.authType,
+    headerName: draft.authType === "api_key" ? draft.headerName.trim() || undefined : undefined,
+    pollIntervalSec: parseInt(draft.pollInterval, 10) || 30,
+  };
+  if (draft.authType === "api_key" && draft.apiKey.trim()) {
+    return { entry, credential: { authType: "api_key", secret: draft.apiKey.trim() } };
+  }
+  if (draft.authType === "basic" && (draft.username.trim() || draft.password.trim())) {
+    return {
+      entry,
+      credential: {
+        authType: "basic",
+        secret: JSON.stringify({ username: draft.username.trim(), password: draft.password.trim() }),
+      },
+    };
+  }
+  return { entry };
 }
 
 // ── Component ──────────────────────────────────────────────────────────
@@ -100,93 +103,49 @@ export default function AddLogEntryModal({
   resourceId,
   existingEntries,
   onEntriesAdded,
-  wpResourceId,
-  wpResourceName,
 }: AddLogEntryModalProps) {
   const appletCtx = useAppletCtx();
-  const wpOnly = !!wpResourceId;
-  // Discovery state
+  const [source, setSource] = useState<"local" | "api">("local");
+
+  // Files
   const [discovered, setDiscovered] = useState<DiscoveredLogSource[]>([]);
   const [scanning, setScanning] = useState(false);
+  const [chosenPaths, setChosenPaths] = useState<string[]>([]);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+  const [query, setQuery] = useState("");
 
-  // Manual entry state
-  const [manualSource, setManualSource] = useState<"local" | "api" | "wordpress">("local");
-  const [localPath, setLocalPath] = useState("");
-  const [apiUrl, setApiUrl] = useState("");
-  const [apiAuthType, setApiAuthType] = useState("none");
-  const [apiHeaderName, setApiHeaderName] = useState("");
-  const [apiKey, setApiKey] = useState("");
-  const [apiUsername, setApiUsername] = useState("");
-  const [apiPassword, setApiPassword] = useState("");
-  const [apiPollInterval, setApiPollInterval] = useState("30");
+  // Endpoints
+  const [draft, setDraft] = useState<ApiDraft>(EMPTY_DRAFT);
+  const [staged, setStaged] = useState<StagedEndpoint[]>([]);
+  const [testResult, setTestResult] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
 
-  // API test console state
-  const [apiTestResult, setApiTestResult] = useState<string | null>(null);
-  const [apiTesting, setApiTesting] = useState(false);
-
-  // WordPress state
-  const [wpResources, setWpResources] = useState<WpResource[]>([]);
-  const [wpLoadingResources, setWpLoadingResources] = useState(false);
-  const [wpSelectedResourceId, setWpSelectedResourceId] = useState("");
-  const [wpLogPath, setWpLogPath] = useState("");
-  const [wpPollInterval, setWpPollInterval] = useState("5");
-  const [wpDetectedPaths, setWpDetectedPaths] = useState<DetectedLogPath[]>([]);
-  const [wpDetecting, setWpDetecting] = useState(false);
-  const [wpShowAllPaths, setWpShowAllPaths] = useState(false);
-  const [wpProjectName, setWpProjectName] = useState("");
-  const [wpSiteUrl, setWpSiteUrl] = useState("");
-
-  // Staged entries
-  const [stagedEntries, setStagedEntries] = useState<StagedEntry[]>([]);
-
-  // Submit state
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Build a set of already-added paths for quick lookup
-  const existingPaths = new Set(
-    existingEntries.filter((e) => e.filePath).map((e) => e.filePath!),
-  );
+  const patchDraft = (patch: Partial<ApiDraft>) => setDraft((prev) => ({ ...prev, ...patch }));
 
   // ── Discovery ──────────────────────────────────────────────────────
 
   useEffect(() => {
     if (!open) return;
 
-    // Reset state on open
+    setSource("local");
+    setChosenPaths([]);
     setSelectedPaths(new Set());
-    setStagedEntries([]);
-    setLocalPath("");
-    setApiUrl("");
-    setApiAuthType("none");
-    setApiHeaderName("");
-    setApiKey("");
-    setApiUsername("");
-    setApiPassword("");
-    setApiPollInterval("30");
-    setManualSource(wpOnly ? "wordpress" : "local");
-    setError(null);
+    setQuery("");
+    setDraft(EMPTY_DRAFT);
+    setStaged([]);
+    setTestResult(null);
+    setTesting(false);
     setSubmitting(false);
-    setApiTestResult(null);
-    setApiTesting(false);
-    setWpResources(wpOnly ? [{ id: wpResourceId!, name: wpResourceName!, resourceType: "wordpress", configJson: "{}" }] : []);
-    setWpLoadingResources(false);
-    setWpSelectedResourceId(wpOnly ? wpResourceId! : "");
-    setWpLogPath("");
-    setWpPollInterval("5");
-    setWpDetectedPaths([]);
-    setWpDetecting(false);
-    setWpShowAllPaths(false);
-    setWpProjectName("");
-    setWpSiteUrl("");
+    setError(null);
 
-    // Scan for log sources
     let cancelled = false;
     setScanning(true);
-    (appletCtx.sdk.logFiles?.discover() ?? Promise.resolve([])).then((rows) => rows as unknown as DiscoveredLogSource[])
-      .then((sources) => {
-        if (!cancelled) setDiscovered(sources);
+    (appletCtx.sdk.logFiles?.discover() ?? Promise.resolve([]))
+      .then((rows) => {
+        if (!cancelled) setDiscovered(rows as unknown as DiscoveredLogSource[]);
       })
       .catch((err) => {
         console.error("[logs] Discovery failed:", err);
@@ -201,322 +160,141 @@ export default function AddLogEntryModal({
     };
   }, [open, appletCtx]);
 
-  // ── Load WP resources when WordPress tab is activated ──────────────
+  // ── Files ──────────────────────────────────────────────────────────
 
-  useEffect(() => {
-    if (!open || manualSource !== "wordpress" || wpResources.length > 0) return;
+  const existingPaths = useMemo(
+    () => new Set(existingEntries.flatMap((e) => (e.filePath ? [e.filePath] : []))),
+    [existingEntries],
+  );
 
-    let cancelled = false;
-    setWpLoadingResources(true);
+  const groups = useMemo(
+    () => groupLogFiles(discovered, chosenPaths, query),
+    [discovered, chosenPaths, query],
+  );
 
-    // Get the project ID for this log resource, then list WP resources in same project
-    (async () => {
-      try {
-        const logResource = (await appletCtx.sdk.resources!.get(resourceId)) as { projectId: string } | null;
-        if (cancelled || !logResource) return;
+  const typedPath = query.trim();
+  const canAddTypedPath =
+    isAbsoluteLogPath(typedPath) && !groups.some((g) => g.paths.includes(typedPath));
 
-        const resources = (await appletCtx.sdk.resources!.list(logResource.projectId)) as unknown as WpResource[];
-        if (cancelled) return;
-
-        const wpRes = resources.filter((r) => r.resourceType === "wordpress");
-        setWpResources(wpRes);
-      } catch (err) {
-        console.error("[logs] Failed to load WP resources:", err);
-      } finally {
-        if (!cancelled) setWpLoadingResources(false);
-      }
-    })();
-
-    return () => { cancelled = true; };
-  }, [open, manualSource, resourceId, wpResources.length]);
-
-  // ── Detect WP log paths when a WP resource is selected ─────────────
-
-  useEffect(() => {
-    if (!open || !wpSelectedResourceId) return;
-
-    let cancelled = false;
-    setWpDetecting(true);
-    setWpDetectedPaths([]);
-
-    invokeWordPressApi<{ result: { detected: DetectedLogPath[]; recommended: string | null } }>(appletCtx, {
-      resourceId: wpSelectedResourceId,
-      func: "detectLogPath",
-      params: {},
-    })
-      .then((resp) => {
-        if (cancelled) return;
-        const data = resp.result ?? (resp as any);
-        setWpDetectedPaths(data.detected || []);
-        if (data.recommended && !wpLogPath) {
-          setWpLogPath(data.recommended);
-        }
-      })
-      .catch((err) => {
-        console.error("[logs] WP log detection failed:", err);
-      })
-      .finally(() => {
-        if (!cancelled) setWpDetecting(false);
-      });
-
-    return () => { cancelled = true; };
-  }, [open, wpSelectedResourceId]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // ── Load WP log settings defaults when selecting a WP resource ─────
-
-  useEffect(() => {
-    if (!wpSelectedResourceId) return;
-
-    const wpRes = wpResources.find((r) => r.id === wpSelectedResourceId);
-    if (!wpRes) return;
-
-    try {
-      const config = JSON.parse(wpRes.configJson);
-      if (config.logSettings?.pollIntervalSec) {
-        setWpPollInterval(String(config.logSettings.pollIntervalSec));
-      }
-      if (config.logSettings?.defaultLogPath && !wpLogPath) {
-        setWpLogPath(config.logSettings.defaultLogPath);
-      }
-    } catch { /* ignore */ }
-  }, [wpSelectedResourceId, wpResources]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // ── Fetch project name for wpOnly context ──────────────────────────
-
-  useEffect(() => {
-    if (!open || !wpOnly || !wpResourceId) return;
-
-    let cancelled = false;
-    (appletCtx.sdk.resources!.get(wpResourceId) as Promise<{ projectId: string; configJson: string } | null>)
-      .then(async (res) => {
-        if (cancelled || !res) return;
-
-        // Extract site URL from WP resource config
-        try {
-          const cfg = JSON.parse(res.configJson);
-          const url = (cfg.hostProtocol || "https://") + (cfg.hostUrl || "");
-          if (cfg.hostUrl) setWpSiteUrl(url);
-        } catch {}
-
-        const projects = (await appletCtx.sdk.projects!.list()) as unknown as { id: string; name: string }[];
-        if (cancelled) return;
-        const proj = projects.find((p) => p.id === res.projectId);
-        if (proj) setWpProjectName(proj.name);
-      })
-      .catch(() => {});
-
-    return () => { cancelled = true; };
-  }, [open, wpOnly, wpResourceId, appletCtx]);
-
-  // ── Path toggle ────────────────────────────────────────────────────
-
-  const togglePath = useCallback((path: string) => {
+  const togglePath = (path: string) => {
     setSelectedPaths((prev) => {
       const next = new Set(prev);
-      if (next.has(path)) {
-        next.delete(path);
-      } else {
-        next.add(path);
-      }
+      if (!next.delete(path)) next.add(path);
       return next;
     });
-  }, []);
+  };
 
-  // ── Stage manual entry ─────────────────────────────────────────────
-
-  const handleAddManualEntry = useCallback(() => {
-    if (manualSource === "local") {
-      const trimmed = localPath.trim();
-      if (!trimmed) return;
-
-      const entry: StagedEntry = {
-        id: crypto.randomUUID(),
-        label: pathBasename(trimmed, trimmed),
-        source: "local",
-        filePath: trimmed,
-      };
-      setStagedEntries((prev) => [...prev, entry]);
-      setLocalPath("");
-    } else if (manualSource === "wordpress") {
-      if (!wpSelectedResourceId || !wpLogPath.trim()) return;
-
-      const wpRes = wpResources.find((r) => r.id === wpSelectedResourceId);
-      const siteName = wpRes?.name || "WordPress";
-      const fileName = pathBasename(wpLogPath.trim(), "error.log");
-
-      const entry: StagedEntry = {
-        id: crypto.randomUUID(),
-        label: `${siteName} — ${fileName}`,
-        source: "wordpress",
-        wpResourceId: wpSelectedResourceId,
-        wpLogPath: wpLogPath.trim(),
-        pollIntervalSec: parseInt(wpPollInterval, 10) || 5,
-      };
-      setStagedEntries((prev) => [...prev, entry]);
-      setWpLogPath("");
-    } else {
-      const trimmedUrl = apiUrl.trim();
-      if (!trimmedUrl) return;
-
-      const entry: StagedEntry = {
-        id: crypto.randomUUID(),
-        label: trimmedUrl,
-        source: "api",
-        url: trimmedUrl,
-        authType: apiAuthType === "none" ? undefined : apiAuthType,
-        headerName:
-          apiAuthType === "api_key" ? apiHeaderName.trim() || undefined : undefined,
-        pollIntervalSec: parseInt(apiPollInterval, 10) || 30,
-      };
-
-      // Attach credential data for later storage
-      if (apiAuthType === "api_key" && apiKey.trim()) {
-        entry._credential = {
-          authType: "api_key",
-          headerName: apiHeaderName.trim() || "Authorization",
-          apiKey: apiKey.trim(),
-        };
-      } else if (apiAuthType === "basic" && (apiUsername.trim() || apiPassword.trim())) {
-        entry._credential = {
-          authType: "basic",
-          username: apiUsername.trim(),
-          password: apiPassword.trim(),
-        };
-      }
-
-      setStagedEntries((prev) => [...prev, entry]);
-      setApiUrl("");
-      setApiAuthType("none");
-      setApiHeaderName("");
-      setApiKey("");
-      setApiUsername("");
-      setApiPassword("");
-      setApiPollInterval("30");
-      setApiTestResult(null);
+  const choosePath = (path: string) => {
+    if (!discovered.some((s) => s.paths.includes(path))) {
+      setChosenPaths((prev) => (prev.includes(path) ? prev : [...prev, path]));
     }
-  }, [
-    manualSource,
-    localPath,
-    apiUrl,
-    apiAuthType,
-    apiHeaderName,
-    apiKey,
-    apiUsername,
-    apiPassword,
-    apiPollInterval,
-    wpSelectedResourceId,
-    wpLogPath,
-    wpPollInterval,
-    wpResources,
-  ]);
+    if (!existingPaths.has(path)) setSelectedPaths((prev) => new Set(prev).add(path));
+    setQuery("");
+  };
 
-  // ── API test ─────────────────────────────────────────────────────
+  const handleBrowse = async () => {
+    try {
+      const selected = await appletCtx.sdk.dialog?.openFile({
+        multiple: false,
+        filters: [
+          { name: "Log files", extensions: ["log", "txt", "out"] },
+          { name: "All files", extensions: ["*"] },
+        ],
+      });
+      if (typeof selected === "string") choosePath(selected);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
 
-  const handleApiTest = useCallback(async () => {
-    const trimmedUrl = apiUrl.trim();
-    if (!trimmedUrl) return;
+  // ── Endpoints ──────────────────────────────────────────────────────
 
-    setApiTesting(true);
-    setApiTestResult(null);
+  const handleAddAnother = () => {
+    const next = stageEndpoint(draft);
+    if (!next) return;
+    setStaged((prev) => [...prev, next]);
+    setDraft(EMPTY_DRAFT);
+    setTestResult(null);
+  };
+
+  const handleTest = async () => {
+    const url = draft.url.trim();
+    if (!url) return;
+
+    setTesting(true);
+    setTestResult(null);
 
     try {
-      const response = await fetch(trimmedUrl, {
-        method: "GET",
-        headers: (() => {
-          const h: Record<string, string> = {};
-          if (apiAuthType === "api_key" && apiKey.trim()) {
-            h[apiHeaderName.trim() || "Authorization"] = apiKey.trim();
-          } else if (apiAuthType === "basic" && apiUsername.trim()) {
-            h["Authorization"] = `Basic ${btoa(`${apiUsername.trim()}:${apiPassword}`)}`;
-          }
-          return h;
-        })(),
-      });
-
-      const text = await response.text();
-      const status = `${response.status} ${response.statusText}`;
-      const preview = text.length > 2000 ? text.slice(0, 2000) + "\n...(truncated)" : text;
-
-      // Try to pretty-print JSON
-      try {
-        const parsed = JSON.parse(text);
-        setApiTestResult(`${status}\n\n${JSON.stringify(parsed, null, 2).slice(0, 2000)}`);
-      } catch {
-        setApiTestResult(`${status}\n\n${preview}`);
+      const headers: Record<string, string> = {};
+      if (draft.authType === "api_key" && draft.apiKey.trim()) {
+        headers[draft.headerName.trim() || "Authorization"] = draft.apiKey.trim();
+      } else if (draft.authType === "basic" && draft.username.trim()) {
+        headers["Authorization"] = `Basic ${btoa(`${draft.username.trim()}:${draft.password}`)}`;
       }
+
+      // The page itself may not reach other hosts; Core sends the request, as its log stream does.
+      const http = appletCtx.sdk.http;
+      if (!http) throw new Error("This version of RightPlace can't test endpoints");
+      const response = (await http.request(url, { method: "GET", headers, responseType: "text" })) as {
+        status: number;
+        body: unknown;
+      };
+      const text = typeof response.body === "string" ? response.body : JSON.stringify(response.body);
+      let body = text;
+      try {
+        body = JSON.stringify(JSON.parse(text), null, 2);
+      } catch {
+        // Plain text
+      }
+      const preview = body.length > 2000 ? `${body.slice(0, 2000)}\n...(truncated)` : body;
+      setTestResult(`Status ${response.status}\n\n${preview}`);
     } catch (err) {
-      setApiTestResult(`Error: ${String(err)}`);
+      setTestResult(`Error: ${String(err)}`);
     } finally {
-      setApiTesting(false);
+      setTesting(false);
     }
-  }, [apiUrl, apiAuthType, apiHeaderName, apiKey, apiUsername, apiPassword]);
-
-  // ── Remove staged entry ────────────────────────────────────────────
-
-  const removeStagedEntry = useCallback((id: string) => {
-    setStagedEntries((prev) => prev.filter((e) => e.id !== id));
-  }, []);
+  };
 
   // ── Submit ─────────────────────────────────────────────────────────
 
-  const totalToAdd = selectedPaths.size + stagedEntries.length;
+  // The endpoint still in the form counts too: no separate "add to list" step.
+  const totalToAdd = selectedPaths.size + staged.length + (draft.url.trim() ? 1 : 0);
 
-  const handleSubmit = useCallback(async () => {
+  const handleSubmit = async () => {
     if (totalToAdd === 0) return;
     setSubmitting(true);
     setError(null);
 
     try {
-      // 1. Build entries from selected discovered paths
-      const discoveredEntries: LogEntry[] = Array.from(selectedPaths).map((path) => ({
-        id: crypto.randomUUID(),
-        label: pathBasename(path, path),
-        source: "local" as const,
-        filePath: path,
-      }));
+      const pending = stageEndpoint(draft);
+      const endpoints = pending ? [...staged, pending] : staged;
 
-      // 2. Store credentials for API entries with auth
-      for (const entry of stagedEntries) {
-        if (entry._credential) {
-          // Kept where Core's log stream reads it: logs:<resourceId>:<entryId>.
-          if (entry._credential.authType === "api_key") {
-            await appletCtx.sdk.logFiles?.setSecret({
-              entryId: entry.id,
-              authType: "api_key",
-              label: entry.label,
-              endpoint: entry.url || "",
-              secret: entry._credential.apiKey || "",
-            });
-          } else if (entry._credential.authType === "basic") {
-            await appletCtx.sdk.logFiles?.setSecret({
-              entryId: entry.id,
-              authType: "basic",
-              label: entry.label,
-              endpoint: entry.url || "",
-              secret: JSON.stringify({
-                username: entry._credential.username,
-                password: entry._credential.password,
-              }),
-            });
-          }
-        }
+      // Kept where Core's log stream reads it: logs:<resourceId>:<entryId>.
+      for (const { entry, credential } of endpoints) {
+        if (!credential) continue;
+        await appletCtx.sdk.logFiles?.setSecret({
+          entryId: entry.id,
+          authType: credential.authType,
+          label: entry.label,
+          endpoint: entry.url || "",
+          secret: credential.secret,
+        });
       }
 
-      // 3. Strip _credential from staged entries
-      const cleanedStaged: LogEntry[] = stagedEntries.map(
-        ({ _credential: _, ...rest }) => rest,
-      );
+      const newEntries: LogEntry[] = [
+        ...Array.from(selectedPaths, (path) => ({
+          id: crypto.randomUUID(),
+          label: pathBasename(path, path),
+          source: "local" as const,
+          filePath: path,
+        })),
+        ...endpoints.map(({ entry }) => entry),
+      ];
 
-      // 4. Combine all new entries
-      const newEntries = [...discoveredEntries, ...cleanedStaged];
+      await appletCtx.sdk.resources!.update(resourceId, {
+        configJson: JSON.stringify({ entries: [...existingEntries, ...newEntries] }),
+      });
 
-      // 5. Update resource configJson
-      const allEntries = [...existingEntries, ...newEntries];
-      await appletCtx.sdk.resources!.update(resourceId, { configJson: JSON.stringify({ entries: allEntries }) });
-
-      // 6. Emit event
-
-      // 7. Notify parent and close
       onEntriesAdded(newEntries);
       onClose();
     } catch (err) {
@@ -524,506 +302,278 @@ export default function AddLogEntryModal({
     } finally {
       setSubmitting(false);
     }
-  }, [
-    totalToAdd,
-    selectedPaths,
-    stagedEntries,
-    existingEntries,
-    resourceId,
-    onEntriesAdded,
-    onClose,
-  ]);
+  };
 
-  // ── Close handler ──────────────────────────────────────────────────
-
-  const handleClose = useCallback(() => {
-    if (submitting) return;
-    onClose();
-  }, [submitting, onClose]);
-
-  // ── All discovered paths flattened ─────────────────────────────────
-
-  const allDiscoveredPaths = discovered.flatMap((source) =>
-    source.paths.map((path) => ({ path, label: source.label })),
-  );
+  const handleClose = () => {
+    if (!submitting) onClose();
+  };
 
   // ── Render ─────────────────────────────────────────────────────────
 
   return (
-    <Modal open={open} onClose={handleClose} size="xl">
-      <div className="modal-add-log-entry">
-        <Modal.Header>{wpOnly ? "Add WordPress Log Entries" : "Add Log Entries"}</Modal.Header>
+    <Modal open={open} onClose={handleClose} maxWidth={600} height="min(580px, 90dvh)" className="overflow-hidden" aria-label="Add logs">
+      <div className="modal-add-log-entry flex h-full flex-col">
+        <Modal.Header className="modal-add-log-entry__header shrink-0">Add logs</Modal.Header>
 
-        <Modal.Body className="modal-add-log-entry__body h-[60vh] min-h-[400px] overflow-hidden">
-          {wpOnly && wpResourceName && (
-            <div className="modal-add-log-entry__wp-context flex items-center gap-2 mb-3 rounded-lg border border-border/40 bg-muted/20 px-3 py-2">
-              <Unplug size={14} className="modal-add-log-entry__wp-context-icon shrink-0 opacity-70" />
-              <div className="modal-add-log-entry__wp-context-info flex-1 flex items-center gap-1.5 min-w-0">
-                <span className="modal-add-log-entry__wp-context-name font-medium truncate">{wpResourceName}</span>
-                {wpSiteUrl && (
-                  <span className="modal-add-log-entry__wp-context-url truncate opacity-70">{wpSiteUrl}</span>
-                )}
+        <Modal.Body className="modal-add-log-entry__body flex min-h-0 flex-1 flex-col gap-3 space-y-0 pt-4">
+          <SegmentedToggle<"local" | "api">
+            full
+            size="md"
+            value={source}
+            onChange={setSource}
+            options={[
+              { value: "local", label: "Files" },
+              { value: "api", label: "API endpoint" },
+            ]}
+            className="modal-add-log-entry__source shrink-0"
+            aria-label="Log source"
+          />
+
+          {source === "local" ? (
+            <>
+              <div className="modal-add-log-entry__file-bar flex shrink-0 items-center gap-2">
+                <SearchInput
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  onClear={() => setQuery("")}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && canAddTypedPath) choosePath(typedPath);
+                  }}
+                  placeholder="Search, or paste a file path"
+                  className="pl-8"
+                  containerClassName="modal-add-log-entry__file-search min-w-0 flex-1"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => void handleBrowse()}
+                  className="modal-add-log-entry__browse-btn h-auto shrink-0 self-stretch px-3"
+                >
+                  <FolderOpen size={14} />
+                  Browse
+                </Button>
               </div>
-              {wpProjectName && (
-                <div className="modal-add-log-entry__wp-context-project flex items-center gap-1 shrink-0 opacity-70">
-                  <GalleryVerticalEnd size={12} className="modal-add-log-entry__wp-context-project-icon" />
-                  <span className="modal-add-log-entry__wp-context-project-name truncate max-w-[120px]">{wpProjectName}</span>
-                </div>
-              )}
-            </div>
-          )}
-          <div className="modal-add-log-entry__layout flex gap-4 h-full">
-            {/* ── Left column: form fields (40%) ───────────────────── */}
-            <div className="modal-add-log-entry__left w-[40%] shrink-0 space-y-3 overflow-y-auto pb-14">
-              {/* Source toggle */}
-              <Tabs
-                value={manualSource}
-                onValueChange={(v) => setManualSource(v as "local" | "api" | "wordpress")}
-              >
-                {!wpOnly && (
-                  <TabsList className="modal-add-log-entry__source-tabs" style={{ height: 'var(--toolbar-height)' }}>
-                    <TabsTrigger
-                      value="local"
-                      className="modal-add-log-entry__source-tab px-3 data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-none"
-                    >
-                      Local File
-                    </TabsTrigger>
-                    <TabsTrigger
-                      value="api"
-                      className="modal-add-log-entry__source-tab px-3 data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-none"
-                    >
-                      API Endpoint
-                    </TabsTrigger>
-                    <TabsTrigger
-                      value="wordpress"
-                      className="modal-add-log-entry__source-tab px-3 data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-none"
-                    >
-                      WordPress
-                    </TabsTrigger>
-                  </TabsList>
+
+              <div className="modal-add-log-entry__file-list min-h-0 flex-1 overflow-y-auto rounded-lg border border-border/60 p-1.5">
+                {canAddTypedPath && (
+                  <button
+                    type="button"
+                    onClick={() => choosePath(typedPath)}
+                    className="modal-add-log-entry__file-typed flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-left hover:bg-accent/50"
+                  >
+                    <Plus size={16} className="shrink-0" />
+                    <span className="min-w-0 break-all">Add {typedPath}</span>
+                  </button>
                 )}
 
-                <TabsContent value="local" className="modal-add-log-entry__tab-local mt-3 space-y-2">
-                  <div className="modal-add-log-entry__local-path space-y-1">
-                    <Label size="sm">File Path</Label>
-                    <FilePathInput
-                      size="sm"
-                      value={localPath}
-                      onChange={setLocalPath}
-                      onBrowse={async () => {
-                        const selected = await appletCtx.sdk.dialog?.openFile({
-                          multiple: false,
-                          filters: [
-                            { name: "Log files", extensions: ["log", "txt", "out"] },
-                            { name: "All files", extensions: ["*"] },
-                          ],
-                        });
-                        return typeof selected === "string" ? selected : null;
-                      }}
-                      placeholder="Path to log file"
-                    />
-                  </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={handleAddManualEntry}
-                    disabled={!localPath.trim()}
-                    className="modal-add-log-entry__add-btn"
-                  >
-                    <Plus size={13} />
-                    Add to list
-                  </Button>
-                </TabsContent>
-
-                <TabsContent value="api" className="modal-add-log-entry__tab-api mt-3 space-y-2">
-                  <div className="modal-add-log-entry__api-url space-y-1">
-                    <Label size="sm">URL</Label>
-                    <Input
-                      size="sm"
-                      value={apiUrl}
-                      onChange={(e) => setApiUrl(e.target.value)}
-                      placeholder="https://api.example.com/logs"
-                    />
-                  </div>
-
-                  <div className="modal-add-log-entry__api-auth space-y-1">
-                    <Label size="sm">Authentication</Label>
-                    <Select value={apiAuthType} onValueChange={setApiAuthType}>
-                      <SelectTrigger size="sm" className="modal-add-log-entry__api-auth-trigger w-full">
-                        <SelectValue placeholder="Auth type" />
-                      </SelectTrigger>
-                      <SelectContent size="sm">
-                        <SelectItem value="none">None</SelectItem>
-                        <SelectItem value="api_key">API Key</SelectItem>
-                        <SelectItem value="basic">Basic Auth</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-
-                  {apiAuthType === "api_key" && (
-                    <div className="modal-add-log-entry__api-key-fields space-y-2">
-                      <div className="modal-add-log-entry__api-header space-y-1">
-                        <Label size="sm">Header Name</Label>
-                        <Input
-                          size="sm"
-                          value={apiHeaderName}
-                          onChange={(e) => setApiHeaderName(e.target.value)}
-                          placeholder="Authorization"
-                        />
-                      </div>
-                      <div className="modal-add-log-entry__api-key space-y-1">
-                        <Label size="sm">API Key</Label>
-                        <Input
-                          size="sm"
-                          type="password"
-                          value={apiKey}
-                          onChange={(e) => setApiKey(e.target.value)}
-                          placeholder="Enter API key"
-                        />
-                      </div>
+                {groups.map((group) => (
+                  <div key={group.label} className="modal-add-log-entry__file-group pb-1.5">
+                    <div className="modal-add-log-entry__file-group-label px-2 pb-0.5 pt-1.5 font-medium opacity-70">
+                      {group.label}
                     </div>
-                  )}
-
-                  {apiAuthType === "basic" && (
-                    <div className="modal-add-log-entry__basic-fields space-y-2">
-                      <div className="modal-add-log-entry__basic-user space-y-1">
-                        <Label size="sm">Username</Label>
-                        <Input
-                          size="sm"
-                          value={apiUsername}
-                          onChange={(e) => setApiUsername(e.target.value)}
-                          placeholder="Username"
-                        />
-                      </div>
-                      <div className="modal-add-log-entry__basic-pass space-y-1">
-                        <Label size="sm">Password</Label>
-                        <Input
-                          size="sm"
-                          type="password"
-                          value={apiPassword}
-                          onChange={(e) => setApiPassword(e.target.value)}
-                          placeholder="Password"
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="modal-add-log-entry__api-poll space-y-1">
-                    <Label size="sm">Poll Interval (seconds)</Label>
-                    <Input
-                      size="sm"
-                      value={apiPollInterval}
-                      onChange={(e) => setApiPollInterval(e.target.value)}
-                      placeholder="30"
-                    />
-                  </div>
-
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={handleAddManualEntry}
-                    disabled={!apiUrl.trim()}
-                    className="modal-add-log-entry__add-btn"
-                  >
-                    <Plus size={13} />
-                    Add to list
-                  </Button>
-                </TabsContent>
-
-                <TabsContent value="wordpress" className={`modal-add-log-entry__tab-wp ${wpOnly ? "mt-0" : "mt-3"} space-y-2`}>
-                  {!wpOnly && (
-                    <div className="modal-add-log-entry__wp-site space-y-1">
-                      <Label size="sm">WordPress Site</Label>
-                      {wpLoadingResources ? (
-                        <div className="modal-add-log-entry__wp-loading flex items-center gap-2 py-1 opacity-70">
-                          <Loader2 size={13} className="animate-spin" />
-                          <span>Loading sites...</span>
-                        </div>
-                      ) : wpResources.length === 0 ? (
-                        <div className="modal-add-log-entry__wp-no-sites py-1 opacity-70">
-                          No WordPress resources in this project
-                        </div>
-                      ) : (
-                        <Select value={wpSelectedResourceId} onValueChange={setWpSelectedResourceId}>
-                          <SelectTrigger size="sm" className="modal-add-log-entry__wp-site-trigger w-full">
-                            <SelectValue placeholder="Select a WordPress site" />
-                          </SelectTrigger>
-                          <SelectContent size="sm">
-                            {wpResources.map((r) => (
-                              <SelectItem key={r.id} value={r.id}>{r.name}</SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="modal-add-log-entry__wp-path space-y-1">
-                    <Label size="sm">Log File Path</Label>
-                    <Input
-                      size="sm"
-                      value={wpLogPath}
-                      onChange={(e) => setWpLogPath(e.target.value)}
-                      placeholder="/var/log/php_error.log"
-                    />
-                  </div>
-
-                  <div className="modal-add-log-entry__wp-poll space-y-1">
-                    <Label size="sm">Poll Interval (seconds)</Label>
-                    <Input
-                      size="sm"
-                      value={wpPollInterval}
-                      onChange={(e) => setWpPollInterval(e.target.value)}
-                      placeholder="5"
-                    />
-                  </div>
-
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={handleAddManualEntry}
-                    disabled={!wpSelectedResourceId || !wpLogPath.trim()}
-                    className="modal-add-log-entry__add-btn"
-                  >
-                    <Plus size={13} />
-                    Add to list
-                  </Button>
-                </TabsContent>
-              </Tabs>
-
-              {/* ── Staged Entries List ────────────────────────────── */}
-              {stagedEntries.length > 0 && (
-                <div className="modal-add-log-entry__staged space-y-1 border-t border-border/40 pt-3">
-                  <Label size="sm">Manual entries to add</Label>
-                  <div className="modal-add-log-entry__staged-list space-y-0.5">
-                    {stagedEntries.map((entry) => (
-                      <div
-                        key={entry.id}
-                        className="modal-add-log-entry__staged-row flex items-center gap-2 rounded-md px-2 py-1 hover:bg-accent/30"
-                      >
-                        <ScrollText size={12} className="modal-add-log-entry__staged-icon shrink-0 opacity-70" />
-                        <span className="modal-add-log-entry__staged-label-text flex-1 min-w-0 truncate" title={entry.label}>
-                          {entry.label}
-                        </span>
-                        <Badge
-                          variant="secondary"
-                          size="sm"
-                          className="modal-add-log-entry__staged-badge"
-                        >
-                          {entry.source === "wordpress" ? "wp" : entry.source}
-                        </Badge>
-                        <button
-                          type="button"
-                          onClick={() => removeStagedEntry(entry.id)}
-                          className="modal-add-log-entry__staged-remove shrink-0 flex items-center justify-center w-5 h-5 rounded hover:bg-destructive/10 cursor-pointer"
-                          aria-label="Remove entry"
-                        >
-                          <X size={11} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* ── Right column: detected logs / API test (60%) ────── */}
-            <div className="modal-add-log-entry__right w-[60%] shrink-0 border-l border-border/40 pl-4 pr-4 space-y-3 overflow-y-auto pb-14">
-              {manualSource === "wordpress" ? (
-                /* ── WordPress Detected Paths ──────────────────── */
-                <div className="modal-add-log-entry__wp-detection space-y-1.5">
-                  <div className="modal-add-log-entry__wp-detection-header flex items-center justify-between">
-                    <Label size="sm" className="!mb-0">
-                      {wpDetecting ? "Detecting log paths..." : "Detected Log Paths"}
-                    </Label>
-                    {wpDetectedPaths.length > 0 && !wpDetecting && (
-                      <button
-                        type="button"
-                        onClick={() => setWpShowAllPaths((v) => !v)}
-                        className="modal-add-log-entry__wp-show-all-toggle opacity-70 hover:opacity-100 cursor-pointer"
-                      >
-                        {wpShowAllPaths ? "Show available only" : "Show all paths"}
-                      </button>
-                    )}
-                  </div>
-
-                  {!wpSelectedResourceId ? (
-                    <div className="modal-add-log-entry__wp-no-selection flex flex-col items-center justify-center h-[120px] opacity-70 gap-1.5">
-                      <Unplug size={18} className="opacity-70" />
-                      <span>Select a WordPress site to detect log paths</span>
-                    </div>
-                  ) : wpDetecting ? (
-                    <div className="modal-add-log-entry__wp-detecting flex items-center gap-2 py-3 opacity-70">
-                      <Loader2 size={13} className="animate-spin" />
-                      <span>Detecting...</span>
-                    </div>
-                  ) : (() => {
-                    const visiblePaths = wpShowAllPaths
-                      ? wpDetectedPaths
-                      : wpDetectedPaths.filter((d) => d.exists && d.readable);
-                    return visiblePaths.length === 0 ? (
-                    <div className="modal-add-log-entry__wp-no-paths py-3 opacity-70">
-                      No log paths detected on this server
-                    </div>
-                  ) : (
-                    <div className="modal-add-log-entry__wp-paths-list space-y-0.5">
-                      {visiblePaths.map((dp) => (
-                        <button
-                          key={dp.path}
-                          type="button"
-                          onClick={() => setWpLogPath(dp.path)}
-                          className={`modal-add-log-entry__wp-path-row flex items-center gap-2 w-full rounded-md px-2 py-1.5 cursor-pointer ${
-                            wpLogPath === dp.path
-                              ? "bg-primary/10 border border-primary/30"
-                              : "hover:bg-accent/30"
+                    {group.paths.map((path) => {
+                      const added = existingPaths.has(path);
+                      return (
+                        <label
+                          key={path}
+                          title={path}
+                          data-rp-id={path}
+                          data-rp-type="logs.file"
+                          data-rp-label={pathBasename(path, path)}
+                          data-rp-source={resourceId}
+                          className={`modal-add-log-entry__file-row flex items-center gap-2.5 rounded-md px-2 py-1 leading-snug ${
+                            added ? "opacity-70" : "cursor-pointer hover:bg-accent/50"
                           }`}
                         >
-                          {dp.exists && dp.readable ? (
-                            <CircleCheck size={12} className="shrink-0 text-emerald-500" />
-                          ) : (
-                            <FileWarning size={12} className="shrink-0 text-yellow-500" />
-                          )}
-                          <div className="modal-add-log-entry__wp-path-info flex-1 min-w-0 text-left">
-                            <div className="modal-add-log-entry__wp-path-text truncate" title={dp.path}>
-                              {dp.path}
-                            </div>
-                            <div className="modal-add-log-entry__wp-path-meta flex items-center gap-1.5 opacity-70">
-                              <span className="modal-add-log-entry__wp-path-source">
-                                {dp.source}
-                                {!dp.exists && " — not found"}
-                                {dp.exists && !dp.readable && " — not readable"}
-                              </span>
-                              {dp.sizeFormatted && (
-                                <>
-                                  <span>·</span>
-                                  <span className="modal-add-log-entry__wp-path-size">{dp.sizeFormatted}</span>
-                                </>
-                              )}
-                              {dp.modified && (
-                                <>
-                                  <span>·</span>
-                                  <span className="modal-add-log-entry__wp-path-modified">{dp.modified}</span>
-                                </>
-                              )}
-                            </div>
-                          </div>
-                        </button>
-                      ))}
-                    </div>
-                  );
-                  })()}
-                </div>
-              ) : manualSource === "local" ? (
-                /* ── Detected Logs ──────────────────────────────── */
-                <div className="modal-add-log-entry__discovery space-y-1.5">
-                  <Label size="sm">
-                    {scanning ? "Scanning for log files..." : "Detected Logs"}
-                  </Label>
-
-                  {scanning ? (
-                    <div className="modal-add-log-entry__discovery-loading flex items-center gap-2 py-3 opacity-70">
-                      <Loader2 size={13} className="animate-spin" />
-                      <span>Scanning...</span>
-                    </div>
-                  ) : allDiscoveredPaths.length === 0 ? (
-                    <div className="modal-add-log-entry__discovery-empty py-3 opacity-70">
-                      No log files detected
-                    </div>
-                  ) : (
-                    <div className="modal-add-log-entry__discovery-list space-y-0.5 overflow-y-auto">
-                      {allDiscoveredPaths.map(({ path }) => {
-                        const alreadyAdded = existingPaths.has(path);
-                        const checked = selectedPaths.has(path);
-
-                        return (
-                          <div
-                            key={path}
-                            className={`modal-add-log-entry__discovery-row flex items-center gap-2 rounded-md px-2 py-1 hover:bg-accent/30 ${alreadyAdded ? "" : "cursor-pointer"}`}
-                            onClick={() => { if (!alreadyAdded) togglePath(path); }}
-                          >
-                            <button
-                              type="button"
-                              onClick={(e) => { e.stopPropagation(); togglePath(path); }}
-                              disabled={alreadyAdded}
-                              className={`modal-add-log-entry__discovery-check w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 ${
-                                checked
-                                  ? "bg-primary border-primary text-primary-foreground"
-                                  : "border-border"
-                              } ${alreadyAdded ? "opacity-70 cursor-default" : "cursor-pointer"}`}
-                            >
-                              {checked && <Check size={9} />}
-                            </button>
-                            <ScrollText size={12} className="modal-add-log-entry__discovery-icon shrink-0 opacity-70" />
-                            <span className="modal-add-log-entry__discovery-path-text flex-1 min-w-0 truncate" title={path}>
-                              {path}
+                          <Checkbox
+                            checked={added || selectedPaths.has(path)}
+                            disabled={added}
+                            onCheckedChange={() => togglePath(path)}
+                            aria-label={path}
+                          />
+                          <span className="modal-add-log-entry__file-text min-w-0 flex-1">
+                            <span className="modal-add-log-entry__file-name block truncate">
+                              {pathBasename(path, path)}
                             </span>
-                            {alreadyAdded && (
-                              <span className="modal-add-log-entry__discovery-added-label opacity-70 shrink-0">
-                                added
-                              </span>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                /* ── API Test Console ───────────────────────────── */
-                <div className="modal-add-log-entry__api-test space-y-1.5">
-                  <div className="modal-add-log-entry__api-test-header flex items-center justify-between">
-                    <Label size="sm" className="!mb-0">API Test Console</Label>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={handleApiTest}
-                      disabled={!apiUrl.trim() || apiTesting}
-                      className="modal-add-log-entry__api-test-btn px-2"
-                    >
-                      {apiTesting ? (
-                        <Loader2 size={11} className="animate-spin" />
-                      ) : (
-                        <Play size={11} />
-                      )}
-                      Test
-                    </Button>
+                            <span className="modal-add-log-entry__file-folder block truncate opacity-70">
+                              {pathDirname(path)}
+                            </span>
+                          </span>
+                          {added && <span className="modal-add-log-entry__file-added shrink-0">Added</span>}
+                        </label>
+                      );
+                    })}
                   </div>
+                ))}
 
-                  <div className="modal-add-log-entry__api-test-output rounded-md border border-border/40 bg-muted/20 min-h-[120px] overflow-y-auto p-2">
-                    {apiTestResult ? (
-                      <pre className="modal-add-log-entry__api-test-result whitespace-pre-wrap break-all opacity-70">
-                        {apiTestResult}
-                      </pre>
+                {groups.length === 0 && !canAddTypedPath && (
+                  <div className="modal-add-log-entry__file-empty flex h-full items-center justify-center gap-2 opacity-70">
+                    {scanning ? (
+                      <>
+                        <Loader2 size={14} className="animate-spin" />
+                        Looking for log files...
+                      </>
+                    ) : typedPath ? (
+                      "No matching log files"
                     ) : (
-                      <div className="modal-add-log-entry__api-test-placeholder flex items-center justify-center h-[120px] opacity-70">
-                        <div className="modal-add-log-entry__api-test-empty flex flex-col items-center gap-1.5">
-                          <Globe size={18} className="opacity-70" />
-                          <span>Enter a URL and click Test</span>
-                        </div>
-                      </div>
+                      "No log files found. Browse to choose one."
                     )}
                   </div>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="modal-add-log-entry__api -mx-1 min-h-0 flex-1 space-y-4 overflow-y-auto px-1 pb-1">
+              {staged.length > 0 && (
+                <div className="modal-add-log-entry__staged space-y-1">
+                  {staged.map(({ entry }) => (
+                    <div
+                      key={entry.id}
+                      data-rp-id={entry.id}
+                      data-rp-type="logs.endpoint"
+                      data-rp-label={entry.label}
+                      data-rp-source={resourceId}
+                      className="modal-add-log-entry__staged-row flex items-center gap-2.5 rounded-md bg-muted/50 px-2.5 py-1.5"
+                    >
+                      <Globe size={14} className="shrink-0 opacity-70" />
+                      <span className="min-w-0 flex-1 truncate" title={entry.label}>
+                        {entry.label}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setStaged((prev) => prev.filter((s) => s.entry.id !== entry.id))}
+                        className="modal-add-log-entry__staged-remove shrink-0 cursor-pointer rounded p-0.5 hover:bg-destructive/10"
+                        aria-label={`Remove ${entry.label}`}
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                  ))}
                 </div>
               )}
-            </div>
-          </div>
 
-          {/* ── Error ─────────────────────────────────────────────── */}
+              <div className="modal-add-log-entry__api-url space-y-1.5">
+                <Label>URL</Label>
+                <div className="flex items-center gap-2">
+                  <Input
+                    value={draft.url}
+                    onChange={(e) => patchDraft({ url: e.target.value })}
+                    placeholder="https://api.example.com/logs"
+                    className="min-w-0 flex-1"
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => void handleTest()}
+                    disabled={!draft.url.trim() || testing}
+                    className="modal-add-log-entry__api-test-btn h-auto shrink-0 self-stretch px-3"
+                  >
+                    {testing ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
+                    Test
+                  </Button>
+                </div>
+              </div>
+
+              <div className="modal-add-log-entry__api-options grid grid-cols-2 gap-3">
+                <div className="modal-add-log-entry__api-auth min-w-0 space-y-1.5">
+                  <Label>Authentication</Label>
+                  <Select
+                    value={draft.authType}
+                    onValueChange={(v) => patchDraft({ authType: v as ApiDraft["authType"] })}
+                  >
+                    <SelectTrigger className="modal-add-log-entry__api-auth-trigger w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">None</SelectItem>
+                      <SelectItem value="api_key">API key</SelectItem>
+                      <SelectItem value="basic">Username and password</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="modal-add-log-entry__api-poll min-w-0 space-y-1.5">
+                  <Label>Check every (seconds)</Label>
+                  <Input
+                    inputMode="numeric"
+                    value={draft.pollInterval}
+                    onChange={(e) => patchDraft({ pollInterval: e.target.value })}
+                    placeholder="30"
+                  />
+                </div>
+
+                {draft.authType === "api_key" && (
+                  <>
+                    <div className="modal-add-log-entry__api-header min-w-0 space-y-1.5">
+                      <Label>Header name</Label>
+                      <Input
+                        value={draft.headerName}
+                        onChange={(e) => patchDraft({ headerName: e.target.value })}
+                        placeholder="Authorization"
+                      />
+                    </div>
+                    <div className="modal-add-log-entry__api-key min-w-0 space-y-1.5">
+                      <Label>API key</Label>
+                      <Input
+                        type="password"
+                        value={draft.apiKey}
+                        onChange={(e) => patchDraft({ apiKey: e.target.value })}
+                      />
+                    </div>
+                  </>
+                )}
+
+                {draft.authType === "basic" && (
+                  <>
+                    <div className="modal-add-log-entry__basic-user min-w-0 space-y-1.5">
+                      <Label>Username</Label>
+                      <Input
+                        value={draft.username}
+                        onChange={(e) => patchDraft({ username: e.target.value })}
+                      />
+                    </div>
+                    <div className="modal-add-log-entry__basic-pass min-w-0 space-y-1.5">
+                      <Label>Password</Label>
+                      <Input
+                        type="password"
+                        value={draft.password}
+                        onChange={(e) => patchDraft({ password: e.target.value })}
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {testResult && (
+                <div className="modal-add-log-entry__api-test-result max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg border border-border/60 bg-muted/30 p-3 [overflow-wrap:anywhere]">
+                  {testResult}
+                </div>
+              )}
+
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={handleAddAnother}
+                disabled={!draft.url.trim()}
+                className="modal-add-log-entry__add-another-btn"
+              >
+                <Plus size={14} />
+                Add another endpoint
+              </Button>
+            </div>
+          )}
+
           {error && (
-            <p className="modal-add-log-entry__error mt-3 rounded-md bg-destructive/10 px-3 py-2 text-destructive">
+            <p className="modal-add-log-entry__error shrink-0 rounded-md bg-destructive/10 px-3 py-2 text-destructive">
               {error}
             </p>
           )}
         </Modal.Body>
 
-        <Modal.Footer className="modal-add-log-entry__footer">
+        <Modal.Footer className="modal-add-log-entry__footer shrink-0">
           <Button
             type="button"
             variant="outline"
+            size="lg"
             onClick={handleClose}
             disabled={submitting}
             className="modal-add-log-entry__cancel-btn flex-1"
@@ -1032,16 +582,17 @@ export default function AddLogEntryModal({
           </Button>
           <Button
             type="button"
-            onClick={handleSubmit}
+            size="lg"
+            onClick={() => void handleSubmit()}
             disabled={totalToAdd === 0 || submitting}
             className="modal-add-log-entry__submit-btn flex-1"
           >
-            {submitting ? (
-              <Loader2 size={14} className="animate-spin" />
-            ) : null}
+            {submitting && <Loader2 size={14} className="animate-spin" />}
             {submitting
               ? "Adding..."
-              : `Add ${totalToAdd} ${totalToAdd === 1 ? "entry" : "entries"}`}
+              : totalToAdd === 0
+                ? "Add"
+                : `Add ${totalToAdd} ${totalToAdd === 1 ? "log" : "logs"}`}
           </Button>
         </Modal.Footer>
       </div>
