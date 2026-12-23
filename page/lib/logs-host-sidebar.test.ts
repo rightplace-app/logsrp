@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildLogsSidebarModel, dispatchLogsSidebarAction } from "./logs-host-sidebar.js";
+import { ALL_LOGS_ID, buildLogsSidebarModel, dispatchLogsSidebarAction } from "./logs-host-sidebar.js";
 
 const entries = [
   { id: "a", label: "app.log", source: "local" as const },
@@ -61,5 +61,18 @@ describe("dispatchLogsSidebarAction", () => {
     expect(items[0]).toMatchObject({ label: "Remove", danger: true });
     items[0].onAction();
     expect(h.remove).toHaveBeenCalledWith("c");
+  });
+});
+
+describe("all logs", () => {
+  it("comes first where several logs can be shown together, and cannot be removed", () => {
+    const model = buildLogsSidebarModel({ entries, loading: false, activeEntryId: ALL_LOGS_ID, isWordPress: false, allLogs: true });
+    const block = model.body[0]!;
+    if (block.type !== "list") throw new Error("no list");
+    expect(block.selected).toEqual([ALL_LOGS_ID]);
+    expect(block.items[0]).toEqual({ id: ALL_LOGS_ID, label: "All logs", icon: "Layers" });
+    const h = host();
+    dispatchLogsSidebarAction({ type: "contextMenu", blockId: "sources", id: ALL_LOGS_ID, token: "t" } as never, handlers(), h as never);
+    expect(h.presentMenu).not.toHaveBeenCalled();
   });
 });

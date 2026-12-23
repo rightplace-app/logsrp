@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import type { Level } from "../state/atoms.js";
 import { LEVEL_CHIP, LEVEL_COLORS, LEVEL_LABEL } from "../lib/log-levels.js";
 import { formatLogTime } from "../lib/log-format.js";
@@ -23,8 +24,9 @@ export function GroupMessage({ parts }: { parts: MessagePart[] }) {
   );
 }
 
-function Activity({ group, range }: { group: LogGroup; range: TimeRange }) {
-  const counts = countInParts(group.timestamps, range, BARS);
+function Activity({ timestamps, from, to }: TimeRange & { timestamps: number[] }) {
+  // A group can hold most of a long log, and the page renders with every new line.
+  const counts = useMemo(() => countInParts(timestamps, { from, to }, BARS), [timestamps, from, to]);
   const highest = Math.max(1, ...counts);
   return (
     <svg
@@ -47,12 +49,16 @@ export function LogGroups({
   range,
   resourceId,
   onOpen,
+  onContextMenu,
 }: {
-  groups: LogGroup[];
+  /** Null while they are first worked out. */
+  groups: LogGroup[] | null;
   range: TimeRange | null;
   resourceId: string;
   onOpen: (group: LogGroup) => void;
+  onContextMenu: (event: React.MouseEvent, group: LogGroup) => void;
 }) {
+  if (!groups) return <div className="page-resource-logs__groups-loading px-3 py-3 opacity-70">Grouping lines...</div>;
   return (
     <div className="page-resource-logs__groups @container">
       {groups.slice(0, MAX_SHOWN).map((group) => {
@@ -63,6 +69,7 @@ export function LogGroups({
             key={group.key}
             type="button"
             onClick={() => onOpen(group)}
+            onContextMenu={(e) => onContextMenu(e, group)}
             data-rp-id={group.key}
             data-rp-type="logs.group"
             data-rp-label={group.parts.map((p) => (typeof p === "string" ? p : p.kind)).join("")}
@@ -81,12 +88,17 @@ export function LogGroups({
               {chip && (
                 <span className={`mr-1.5 inline-block rounded px-1.5 font-medium ${chip}`}>{LEVEL_LABEL[level!]}</span>
               )}
+              {group.sourceLabel && (
+                <span className="mr-1.5 inline-block max-w-full truncate rounded border border-border px-1.5 align-bottom">
+                  {group.sourceLabel}
+                </span>
+              )}
               {group.tags.map((tag, i) => (
                 <span key={i} className="mr-1.5 inline-block rounded bg-foreground/[0.07] px-1.5">{tag}</span>
               ))}
               <GroupMessage parts={group.parts} />
             </span>
-            {range && <Activity group={group} range={range} />}
+            {range && <Activity timestamps={group.timestamps} from={range.from} to={range.to} />}
             {group.lastTimestamp !== null && (
               <span title="Last seen" className="page-resource-logs__group-last shrink-0 whitespace-nowrap tabular-nums opacity-70">
                 {formatLogTime(group.lastTimestamp)}

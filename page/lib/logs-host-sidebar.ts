@@ -4,11 +4,16 @@ import type { SidebarAction, SidebarHostMenuPresenter, SidebarModel } from "@rig
 
 import type { LogEntry } from "../AddLogEntryModal";
 
+/** The row that shows every log in one order of time. */
+export const ALL_LOGS_ID = "all-logs";
+
 export interface BuildLogsSidebarModelInput {
   entries: Pick<LogEntry, "id" | "label" | "source">[];
   loading: boolean;
   activeEntryId: string | null;
   isWordPress: boolean;
+  /** Several logs can be shown together. */
+  allLogs?: boolean;
 }
 
 export function entryIconName(source: LogEntry["source"]): "Unplug" | "Globe" | "ScrollText" {
@@ -31,12 +36,15 @@ export function buildLogsSidebarModel(input: BuildLogsSidebarModelInput): Sideba
           type: "list",
           id: "sources",
           selected: input.activeEntryId ? [input.activeEntryId] : [],
-          items: input.entries.map((entry) => ({
+          items: [
+            ...(input.allLogs ? [{ id: ALL_LOGS_ID, label: "All logs", icon: "Layers" }] : []),
+            ...input.entries.map((entry) => ({
             id: entry.id,
             label: entry.label,
             icon: entryIconName(entry.source),
             actions: [{ id: "remove", icon: "X", label: `Remove ${entry.label}` }],
-          })),
+            })),
+          ],
         }];
   return {
     toolbar: { items: [{ type: "button", id: "add", icon: "Plus", label: "Add log entry" }] },
@@ -69,7 +77,7 @@ export function dispatchLogsSidebarAction(
     case "contextMenu": {
       // Also the way to remove on a host that draws no row actions.
       const id = action.id;
-      if (action.blockId !== "sources" || !id) return;
+      if (action.blockId !== "sources" || !id || id === ALL_LOGS_ID) return;
       host.presentMenu(action.token, [{ label: "Remove", danger: true, onAction: () => handlers.remove(id) }]);
       return;
     }

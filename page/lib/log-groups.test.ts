@@ -1,9 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { groupKeyOf, groupLines, splitMessage, type GroupableLine } from "./log-groups.js";
 
-let n = 0;
 const line = (text: string, level: string | null = null, timestamp: number | null = null): GroupableLine =>
-  ({ line: text, level, timestamp, isJson: false, lineNumber: ++n });
+  ({ line: text, level, timestamp });
 const shape = (text: string) => splitMessage(text).map((p) => (typeof p === "string" ? p : `<${p.kind}>`)).join("");
 
 describe("splitMessage", () => {
@@ -36,9 +35,9 @@ describe("groupLines", () => {
     expect(groups[0]!.parts).toEqual(["pid ", { kind: "number", value: "7" }, " timeout (", "30", " sec)"]);
   });
 
-  it("separates levels and reads the message of a JSON line", () => {
+  it("separates levels and logs", () => {
     expect(groupKeyOf(line("a 1", "ERROR"))).not.toBe(groupKeyOf(line("a 1", "INFO")));
-    const json = { ...line(`{"msg":"a 1","t":5}`, "INFO"), isJson: true };
-    expect(groupKeyOf(json)).toBe(groupKeyOf(line("a 2", "INFO")));
+    expect(groupKeyOf({ ...line("a 1"), sourceId: "x" })).not.toBe(groupKeyOf({ ...line("a 1"), sourceId: "y" }));
+    expect(groupKeyOf(line("a 1"))).toBe(groupKeyOf(line("a 2")));
   });
 });

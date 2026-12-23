@@ -39,7 +39,23 @@
     "projects:read",
     "fs:local:read",
     "places:write",
-    "network:http"
+    "network:http",
+    "context_ids:create",
+    "clipboard:write"
+  ],
+  "optionalScopes": [
+    {
+      "scope": "network:http",
+      "reason": "Test an API endpoint before you add it"
+    },
+    {
+      "scope": "context_ids:create",
+      "reason": "Hand an error to your agent as a short id"
+    },
+    {
+      "scope": "clipboard:write",
+      "reason": "Copy an error for your agent"
+    }
   ],
   "categories": [
     {

@@ -26,6 +26,7 @@ import {
   ContextMenu,
   type ContextMenuState,
   type ContextMenuItem,
+  useToast,
 } from "@rightplace/ui";
 import {
   Search,
@@ -42,50 +43,41 @@ import {
   Globe,
   Unplug,
   ListFilter,
+  Layers,
+  Bot,
   Copy,
   ClipboardCopy,
   ArrowDownToLine,
 } from "lucide-react";
 import { invokeWordPressApi } from "../lib/wpApi.js";
-import { parseLogText, formatLogTime, type ParsedLogText } from "../lib/log-format.js";
+import { formatLogTime } from "../lib/log-format.js";
+import { addLines, readLine, trimWaiting, type LogLine, type RawLogLine } from "../lib/log-lines.js";
+import { copyForAgent, groupContext, lineContext, type LogContext } from "../lib/agent-context.js";
 import { buildLogsFooter, logSourceLocation } from "../lib/logs-footer.js";
 import { LEVEL_CHIP, LEVEL_COLORS, LEVEL_LABEL, isErrorLevel } from "../lib/log-levels.js";
-import { groupKeyOf, groupLines, type LogGroup } from "../lib/log-groups.js";
+import { useLogGroups } from "../lib/use-log-groups.js";
+import { groupKeyOf, type LogGroup } from "../lib/log-groups.js";
 import { buildTimeline, findFrom, type TimeRange } from "../lib/log-timeline.js";
 import { GroupMessage, LogGroups } from "../components/LogGroups.js";
 import { LogTimeline } from "../components/LogTimeline.js";
-import { buildLogsSidebarModel, dispatchLogsSidebarAction } from "../lib/logs-host-sidebar.js";
+import { ALL_LOGS_ID, buildLogsSidebarModel, dispatchLogsSidebarAction } from "../lib/logs-host-sidebar.js";
 import AddLogEntryModal, { type LogEntry } from "../AddLogEntryModal";
 
 // ── Types ──────────────────────────────────────────────────────────────
-
-interface LogLine {
-  line: string;
-  timestamp: number | null;
-  level: string | null;
-  isJson: boolean;
-  lineNumber: number;
-  parsed?: ParsedLogText;
-}
 
 type Level = "DEBUG" | "INFO" | "WARN" | "ERROR" | "FATAL";
 
 const ALL_LEVELS: Level[] = ["DEBUG", "INFO", "WARN", "ERROR", "FATAL"];
 
-/** Adds the parsed parts; a level or time written in the line wins over the guess. */
-function withParsed(log: LogLine): LogLine {
-  if (log.isJson) return log;
-  const parsed = parseLogText(log.line);
-  return { ...log, parsed, level: parsed.level ?? log.level, timestamp: parsed.timestamp ?? log.timestamp };
-}
-
 const MAX_LINES = 50_000;
 const FLUSH_INTERVAL_MS = 100;
+/** Reading waiting lines may take this much of each interval, so a long log does not hold the page. */
+const READ_BUDGET_MS = 40;
 const NEW_LINE_WINDOW_MS = 2000;
 
 // ── PHP log line parser ─────────────────────────────────────────────────
 
-function parsePhpLogLine(raw: string, lineNumber: number): LogLine {
+function parsePhpLogLine(raw: string, lineNumber: number): RawLogLine {
   const match = raw.match(/^\[(\d{2}-\w{3}-\d{4}\s+\d{2}:\d{2}:\d{2})\s+\w+\]/);
   let timestamp: number | null = null;
   if (match) {
@@ -135,6 +127,7 @@ function LogRow({
   isFocused,
   onToggleExpand,
   onContextMenu,
+  onCopyForAgent,
 }: {
   log: LogLine;
   expanded: boolean;
@@ -142,6 +135,7 @@ function LogRow({
   isFocused: boolean;
   onToggleExpand: () => void;
   onContextMenu: (e: React.MouseEvent) => void;
+  onCopyForAgent: () => void;
 }) {
   const level = log.level as Level | null;
   const parsed = log.parsed;
@@ -216,6 +210,11 @@ function LogRow({
               {LEVEL_LABEL[level!]}
             </span>
           )}
+          {log.sourceLabel && (
+            <span className="page-resource-logs__source-chip inline-block max-w-full truncate rounded border border-border align-bottom px-1.5 mr-1.5">
+              {log.sourceLabel}
+            </span>
+          )}
           {parsed?.tags.map((tag, i) => (
             <span key={i} className="page-resource-logs__tag inline-block rounded bg-foreground/[0.07] px-1.5 mr-1.5">
               {tag}
@@ -238,6 +237,10 @@ function LogRow({
             </dl>
           )}
           <div className="page-resource-logs__details-raw opacity-80">{json?.pretty ?? log.line}</div>
+          <Button variant="outline" size="sm" onClick={onCopyForAgent} className="page-resource-logs__copy-for-agent">
+            <Bot size={13} />
+            Copy for agent
+          </Button>
         </div>
       )}
     </div>
@@ -432,7 +435,11 @@ export default function ResourceLogsPage() {
   const hasAdvancedFilter = timestampFrom || timestampTo || excludePattern;
 
   const scrollRef = useRef<HTMLDivElement>(null);
-  const bufferRef = useRef<LogLine[]>([]);
+  const bufferRef = useRef<RawLogLine[]>([]);
+  /** The last time seen in each open log. */
+  const placesRef = useRef(new Map<string, number>());
+  /** Core has sent what the logs held when they were opened; the page may still be reading it. */
+  const allSentRef = useRef(false);
   const flushTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const tailingRef = useRef(tailing);
   tailingRef.current = tailing;
@@ -444,6 +451,16 @@ export default function ResourceLogsPage() {
   const activeEntry = useMemo(
     () => entries.find((e) => e.id === activeEntryId) ?? null,
     [entries, activeEntryId],
+  );
+
+  // Several logs in one order of time. WordPress logs are read another way and are not part of it.
+  const canStream = ctx.sdk.logFiles?.capabilities?.streams === true;
+  const streamable = useMemo(() => entries.filter((e) => e.source !== "wordpress"), [entries]);
+  const canShowAll = canStream && streamable.length > 1;
+  const showAll = canShowAll && activeEntryId === ALL_LOGS_ID;
+  const followed = useMemo(
+    () => (showAll ? streamable : activeEntry && activeEntry.source !== "wordpress" ? [activeEntry] : []),
+    [showAll, streamable, activeEntry],
   );
 
   // ── Sidebar resize ──────────────────────────────────────────────────
@@ -474,21 +491,29 @@ export default function ResourceLogsPage() {
   // ── Flush buffer into state ──────────────────────────────────────────
 
   const flushBuffer = useCallback(() => {
-    if (bufferRef.current.length === 0) return;
-    const batch = bufferRef.current.map(withParsed);
-    bufferRef.current = [];
-
-    setLines((prev) => {
-      const next = [...prev, ...batch];
-      if (next.length > MAX_LINES) {
-        return next.slice(next.length - MAX_LINES);
+    const waiting = trimWaiting(bufferRef.current, MAX_LINES);
+    if (waiting.length === 0) {
+      if (allSentRef.current && !initialDoneRef.current) {
+        initialDoneRef.current = true;
+        setInitialDone(true);
+        // Set threshold so only lines after initial load are "new"
+        setNewLineThreshold(Date.now());
       }
-      return next;
-    });
+      return;
+    }
+    const arrived = initialDoneRef.current ? Date.now() : null;
+    const until = performance.now() + READ_BUDGET_MS;
+    const batch: LogLine[] = [];
+    while (batch.length < waiting.length && (batch.length % 64 !== 0 || performance.now() < until)) {
+      batch.push(readLine(waiting[batch.length]!, placesRef.current, arrived));
+    }
+    bufferRef.current = waiting.slice(batch.length);
+
+    setLines((prev) => addLines(prev, batch, MAX_LINES, showAll));
 
     // Mark new lines for highlight
     setNewLineThreshold(Date.now());
-  }, []);
+  }, [showAll]);
 
   // ── Load entries from resource configJson ─────────────────────────────
 
@@ -547,6 +572,13 @@ export default function ResourceLogsPage() {
   useEffect(() => {
     loadEntries();
   }, [loadEntries]);
+
+  // The open log is gone, or "All logs" is no longer possible: open the first one.
+  useEffect(() => {
+    if (loadingEntries || showAll || activeEntry || entries.length === 0) return;
+    setLines([]);
+    setActiveEntryId(entries[0]!.id);
+  }, [loadingEntries, showAll, activeEntry, entries, setActiveEntryId]);
 
   // ── Entry select handler ────────────────────────────────────────────
 
@@ -612,9 +644,9 @@ export default function ResourceLogsPage() {
   const sidebarModel = useMemo(
     () =>
       resourceId
-        ? buildLogsSidebarModel({ entries, loading: loadingEntries, activeEntryId, isWordPress })
+        ? buildLogsSidebarModel({ entries, loading: loadingEntries, activeEntryId, isWordPress, allLogs: canShowAll })
         : null,
-    [resourceId, entries, loadingEntries, activeEntryId, isWordPress],
+    [resourceId, entries, loadingEntries, activeEntryId, isWordPress, canShowAll],
   );
 
   const { hostSidebar } = useSidebarHost({
@@ -635,48 +667,56 @@ export default function ResourceLogsPage() {
   // ── Start/stop log stream + listeners (local + API only) ─────────────
 
   useEffect(() => {
-    if (!resourceId || !activeEntry || activeEntry.source === "wordpress") return;
+    const logFiles = ctx.sdk.logFiles;
+    if (!resourceId || followed.length === 0 || !logFiles) return;
 
     let cancelled = false;
     bufferRef.current = [];
+    placesRef.current = new Map();
+    initialDoneRef.current = false;
+    allSentRef.current = false;
+    if (showAll) setLines([]);
 
-    const streamParams: Record<string, unknown> = { resourceId };
-    if (activeEntry.source === "local" && activeEntry.filePath) {
-      streamParams.filePath = activeEntry.filePath;
-    } else if (activeEntry.source === "api" && activeEntry.url) {
-      streamParams.apiUrl = activeEntry.url;
-      streamParams.apiAuthType = activeEntry.authType || "none";
-      streamParams.apiHeaderName = activeEntry.headerName;
-      streamParams.apiPollIntervalSec = activeEntry.pollIntervalSec;
-      streamParams.apiEntryId = activeEntry.id;
-    }
+    const allSent = () => {
+      if (!cancelled) allSentRef.current = true;
+    };
+    let waitingFor = followed.length;
+    let initialTimer: ReturnType<typeof setTimeout> | null = null;
+    const stops: Array<() => void> = [];
 
-    // Core's log stream for this Resource (ctx.sdk.logFiles, scope logs:read).
-    const { resourceId: _rid, ...source } = streamParams;
-    void _rid;
-    let stopListening: (() => void) | null = null;
-    const logFiles = ctx.sdk.logFiles;
-    if (logFiles) {
+    for (const entry of followed) {
+      const source =
+        entry.source === "local"
+          ? { filePath: entry.filePath }
+          : {
+              apiUrl: entry.url,
+              apiAuthType: entry.authType || "none",
+              apiHeaderName: entry.headerName,
+              apiPollIntervalSec: entry.pollIntervalSec,
+              apiEntryId: entry.id,
+            };
+      const from = showAll ? { sourceId: entry.id, sourceLabel: entry.label } : { sourceId: entry.id };
+      // Core's log stream for this Resource (ctx.sdk.logFiles, scope logs:read).
       logFiles
         .follow(
-          source,
+          canStream ? { ...source, streamId: entry.id } : source,
           (payload) => {
             if (cancelled) return;
-            if (Array.isArray(payload)) bufferRef.current.push(...(payload as LogLine[]));
-            else bufferRef.current.push(payload as LogLine);
+            for (const line of (Array.isArray(payload) ? payload : [payload]) as RawLogLine[]) {
+              bufferRef.current.push({ ...line, ...from });
+            }
           },
           () => {
-            if (!cancelled) {
-              setInitialDone(true);
-              // Set threshold so only lines after initial load are "new"
-              setNewLineThreshold(Date.now());
-            }
+            waitingFor -= 1;
+            if (waitingFor === 0) allSent();
+            // A log that cannot be read never reports; the others do not wait for it.
+            else initialTimer ??= setTimeout(allSent, 1500);
           },
         )
         .then((stop) => {
           if (cancelled) stop();
           else {
-            stopListening = stop;
+            stops.push(stop);
             setConnected(true);
           }
         })
@@ -689,17 +729,20 @@ export default function ResourceLogsPage() {
 
     return () => {
       cancelled = true;
+      if (initialTimer) clearTimeout(initialTimer);
       if (flushTimerRef.current) {
         clearInterval(flushTimerRef.current);
         flushTimerRef.current = null;
       }
       bufferRef.current = [];
-      void ctx.sdk.logFiles?.stop().catch(() => {});
-      stopListening?.();
+      if (!canStream) void logFiles.stop().catch(() => {});
+      for (const stop of stops) stop();
       setConnected(false);
       setInitialDone(false);
+      initialDoneRef.current = false;
+      allSentRef.current = false;
     };
-  }, [ctx, resourceId, activeEntry, flushBuffer]);
+  }, [ctx, resourceId, followed, showAll, canStream, flushBuffer]);
 
   // ── WordPress frontend polling ──────────────────────────────────────
 
@@ -797,17 +840,46 @@ export default function ResourceLogsPage() {
 
   // ── Toggle JSON expansion ────────────────────────────────────────────
 
-  const toggleExpanded = useCallback((lineNumber: number) => {
+  const toggleExpanded = useCallback((id: number) => {
     setExpandedLines((prev) => {
       const next = new Set(prev);
-      if (next.has(lineNumber)) {
-        next.delete(lineNumber);
+      if (next.has(id)) {
+        next.delete(id);
       } else {
-        next.add(lineNumber);
+        next.add(id);
       }
       return next;
     });
   }, []);
+
+  // ── Copy for agent ───────────────────────────────────────────────────
+
+  const toast = useToast();
+  const linesRef = useRef(lines);
+  linesRef.current = lines;
+  const matchingRef = useRef<LogLine[]>([]);
+  const contextSource = useMemo(
+    () => ({ resourceId: resourceId ?? "", projectId: ctx.projectId, entries }),
+    [resourceId, ctx.projectId, entries],
+  );
+  const copyContext = useCallback(async (context: LogContext) => {
+    try {
+      await copyForAgent(ctx, context);
+      toast({ title: "Copied for your agent", message: "Paste it into a chat to ask for the cause.", severity: "success" });
+    } catch (err) {
+      toast({ title: "Could not copy", message: String(err), severity: "error" });
+    }
+  }, [ctx, toast]);
+  const copyLine = useCallback(
+    (log: LogLine) => void copyContext(lineContext(contextSource, log, linesRef.current)),
+    [copyContext, contextSource],
+  );
+  const copyGroup = useCallback((group: LogGroup) => {
+    let latest: LogLine | undefined;
+    // The latest of those shown: the filters and the picked time apply.
+    for (const log of matchingRef.current) if (groupKeyOf(log) === group.key) latest = log;
+    if (latest) void copyContext(groupContext(contextSource, group, latest, linesRef.current));
+  }, [copyContext, contextSource]);
 
   // ── Context menu handler ──────────────────────────────────────────────
 
@@ -855,6 +927,8 @@ export default function ResourceLogsPage() {
       },
     );
 
+    items.push({ label: "Copy for Agent", icon: Bot, onAction: () => copyLine(log) });
+
     if (log.isJson) {
       items.push({
         label: "Copy as Pretty JSON",
@@ -884,7 +958,7 @@ export default function ResourceLogsPage() {
     );
 
     setCtxMenu({ x: e.clientX, y: e.clientY, items });
-  }, [setEnabledLevelsList]);
+  }, [setEnabledLevelsList, copyLine]);
 
   // ── Filtered lines ──────────────────────────────────────────────────
 
@@ -957,6 +1031,8 @@ export default function ResourceLogsPage() {
     return result;
   }, [lines, enabledLevels, search, timestampFrom, timestampTo, excludePattern, timeRange]);
 
+  matchingRef.current = matchingLines;
+
   const openGroupKey = openGroup?.key;
   const filteredLines = useMemo(
     () => (openGroupKey ? matchingLines.filter((l) => groupKeyOf(l) === openGroupKey) : matchingLines),
@@ -965,7 +1041,7 @@ export default function ResourceLogsPage() {
 
   const showGroups = view === "groups" && !openGroup;
   const timeline = useMemo(() => buildTimeline(filteredLines), [filteredLines]);
-  const groups = useMemo(() => (showGroups ? groupLines(matchingLines) : []), [showGroups, matchingLines]);
+  const groups = useLogGroups(matchingLines, showGroups);
   const hasErrors = useMemo(() => filteredLines.some((l) => isErrorLevel(l.level)), [filteredLines]);
 
   const levelCounts = useMemo(() => {
@@ -977,7 +1053,7 @@ export default function ResourceLogsPage() {
   // ── Global footer ────────────────────────────────────────────────────
 
   const workspaces = ctx.sdk.workspaces;
-  const footerLabel = activeEntry ? logSourceLocation(activeEntry) : undefined;
+  const footerLabel = showAll ? `All logs (${streamable.length})` : activeEntry ? logSourceLocation(activeEntry) : undefined;
   // A modal or embedded mount gets no host sidebar and no global footer either.
   const hostFooter = hostSidebar && typeof workspaces?.setFooter === "function";
 
@@ -1012,7 +1088,7 @@ export default function ResourceLogsPage() {
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 30,
     // Measured heights belong to the line, not to its place in the filtered list.
-    getItemKey: useCallback((index: number) => filteredLines[index]?.lineNumber ?? index, [filteredLines]),
+    getItemKey: useCallback((index: number) => filteredLines[index]?.id ?? index, [filteredLines]),
     overscan: 30,
   });
 
@@ -1068,17 +1144,33 @@ export default function ResourceLogsPage() {
 
   // ── Next / previous error ────────────────────────────────────────────
 
+  // Until the person scrolls away, the next jump goes on from the last one.
+  const atFocusedRef = useRef(false);
+  const leaveFocused = () => {
+    atFocusedRef.current = false;
+  };
+
   const goToError = useCallback((step: 1 | -1) => {
     const range = virtualizer.range;
-    const focused = focusedLine === null ? -1 : filteredLines.findIndex((l) => l.lineNumber === focusedLine);
-    // Go on from the last one while it is on screen, otherwise from what is on screen.
-    const onScreen = range != null && focused >= range.startIndex && focused <= range.endIndex;
-    const start = onScreen ? focused : step === 1 ? (range?.startIndex ?? 0) - 1 : (range?.endIndex ?? 0) + 1;
+    const focused = focusedLine === null ? -1 : filteredLines.findIndex((l) => l.id === focusedLine);
+    const start = atFocusedRef.current && focused >= 0
+      ? focused
+      : step === 1 ? (range?.startIndex ?? 0) - 1 : (range?.endIndex ?? 0) + 1;
     const index = findFrom(filteredLines.length, start, step, (i) => isErrorLevel(filteredLines[i]!.level));
     if (index < 0) return;
     setTailing(false);
-    setFocusedLine(filteredLines[index]!.lineNumber);
-    virtualizer.scrollToIndex(index, { align: "center" });
+    setFocusedLine(filteredLines[index]!.id);
+    atFocusedRef.current = true;
+    // Rows on the way are measured only now and move the target, so aim until it holds.
+    const aim = (tries: number) => {
+      virtualizer.scrollToIndex(index, { align: "center" });
+      if (tries === 0) return;
+      setTimeout(() => {
+        const wanted = virtualizer.getOffsetForIndex(index, "center")?.[0];
+        if (wanted !== undefined && Math.abs(wanted - (virtualizer.scrollOffset ?? 0)) > 2) aim(tries - 1);
+      }, 50);
+    };
+    aim(8);
   }, [filteredLines, focusedLine, setTailing, virtualizer]);
 
   useEffect(() => {
@@ -1157,7 +1249,20 @@ export default function ResourceLogsPage() {
                   </Button>
                 </div>
               ) : (
-                entries.map((entry) => {
+                <>
+                {canShowAll && (
+                  <button
+                    type="button"
+                    onClick={() => handleEntrySelect(ALL_LOGS_ID)}
+                    className={`page-resource-logs__entry-all flex w-full items-center gap-1.5 px-2 py-1 cursor-pointer ${
+                      showAll ? "bg-accent/60" : "hover:bg-accent/30"
+                    }`}
+                  >
+                    <Layers size={12} className="shrink-0" />
+                    All logs
+                  </button>
+                )}
+                {entries.map((entry) => {
                   const isActive = activeEntryId === entry.id;
                   return (
                     <div
@@ -1192,7 +1297,8 @@ export default function ResourceLogsPage() {
                       </button>
                     </div>
                   );
-                })
+                })}
+                </>
               )}
             </div>
 
@@ -1392,6 +1498,17 @@ export default function ResourceLogsPage() {
                   </button>
                 </span>
               )}
+              {openGroup && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => copyGroup(openGroup)}
+                  className="page-resource-logs__copy-for-agent ml-auto shrink-0"
+                >
+                  <Bot size={13} />
+                  Copy for agent
+                </Button>
+              )}
             </div>
           )}
 
@@ -1401,6 +1518,14 @@ export default function ResourceLogsPage() {
             <div className="page-resource-logs__groups-scroll absolute inset-0 z-10 overflow-y-auto bg-background">
               <LogGroups
                 groups={groups}
+                onContextMenu={(e, group) => {
+                  e.preventDefault();
+                  setCtxMenu({
+                    x: e.clientX,
+                    y: e.clientY,
+                    items: [{ label: "Copy for Agent", icon: Bot, onAction: () => copyGroup(group) }],
+                  });
+                }}
                 range={timeline && { from: timeline[0]!.from, to: timeline[timeline.length - 1]!.to }}
                 resourceId={resourceId}
                 onOpen={(group) => {
@@ -1415,6 +1540,9 @@ export default function ResourceLogsPage() {
           <div
             ref={scrollRef}
             inert={showGroups && matchingLines.length > 0}
+            onWheel={leaveFocused}
+            onTouchMove={leaveFocused}
+            onPointerDown={leaveFocused}
             className="page-resource-logs__lines flex-1 overflow-y-auto overflow-x-hidden"
           >
             {filteredLines.length === 0 && initialDone ? (
@@ -1431,7 +1559,7 @@ export default function ResourceLogsPage() {
                   const isNew = initialDone && newLineThreshold > 0 && log.timestamp != null && log.timestamp >= newLineThreshold;
                   return (
                     <div
-                      key={log.lineNumber}
+                      key={log.id}
                       ref={virtualizer.measureElement}
                       data-index={virtualRow.index}
                       className="page-resource-logs__virtual-row"
@@ -1445,10 +1573,11 @@ export default function ResourceLogsPage() {
                     >
                       <LogRow
                         log={log}
-                        expanded={expandedLines.has(log.lineNumber)}
+                        expanded={expandedLines.has(log.id)}
                         isNew={isNew}
-                        isFocused={log.lineNumber === focusedLine}
-                        onToggleExpand={() => toggleExpanded(log.lineNumber)}
+                        isFocused={log.id === focusedLine}
+                        onToggleExpand={() => toggleExpanded(log.id)}
+                        onCopyForAgent={() => copyLine(log)}
                         onContextMenu={(e) => handleRowContextMenu(e, log)}
                       />
                     </div>
