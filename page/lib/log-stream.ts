@@ -2,15 +2,17 @@ import type { LogEntry } from "../AddLogEntryModal";
 import type { RawLogLine } from "./log-lines.js";
 
 const PAGE_ID = Math.random().toString(36).slice(2, 10);
+let opened = 0;
 
 /**
- * What Core's log stream needs to open this log. Where Core runs several streams, a file gets one of
- * this page's own: pages that share a stream each get what the other one asked for. An endpoint's
- * stream carries the entry's id, which names its saved secret.
+ * What Core's log stream needs to open this log. Where Core runs several streams, a file gets a new one
+ * each time it is opened: pages that share a stream each get what the other one asked for, and a stream
+ * opened again under the name of one that is still ending could not be stopped any more, so that its
+ * lines came twice. An endpoint's stream carries the entry's id, which names its saved secret.
  */
 export function streamSource(entry: LogEntry, streams: boolean) {
   return entry.source === "local"
-    ? { filePath: entry.filePath, ...(streams ? { streamId: `${entry.id}_${PAGE_ID}` } : {}) }
+    ? { filePath: entry.filePath, ...(streams ? { streamId: `${entry.id}_${PAGE_ID}_${++opened}` } : {}) }
     : {
         apiUrl: entry.url,
         apiAuthType: entry.authType || "none",

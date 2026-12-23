@@ -10,6 +10,11 @@ describe("streamSource", () => {
     expect(streamSource({ id: "0b7e-1", label: "a", source: "api", url: "https://x" }, true)).toMatchObject({ streamId: "0b7e-1", apiEntryId: "0b7e-1" });
     expect(streamSource({ id: "0b7e-1", label: "a", source: "local", filePath: "/a.log" }, false)).toEqual({ filePath: "/a.log" });
   });
+
+  it("never opens a file under the name of a stream that may still be ending", () => {
+    const entry = { id: "0b7e-1", label: "a", source: "local" as const, filePath: "/a.log" };
+    expect(streamSource(entry, true).streamId).not.toBe(streamSource(entry, true).streamId);
+  });
 });
 
 describe("createLineGate", () => {
