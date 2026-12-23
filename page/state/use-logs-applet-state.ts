@@ -16,6 +16,7 @@ import {
 import {
   sidebarWidthAtom,
   sidebarCollapsedAtom,
+  viewAtom,
   searchAtom,
   enabledLevelsAtom,
   showAdvancedFilterAtom,
@@ -47,6 +48,7 @@ export function useLogsAppletState(
       atoms: {
         sidebarWidth: sidebarWidthAtom,
         sidebarCollapsed: sidebarCollapsedAtom,
+        view: viewAtom,
         search: searchAtom,
         enabledLevels: enabledLevelsAtom,
         showAdvancedFilter: showAdvancedFilterAtom,

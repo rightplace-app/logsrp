@@ -19,6 +19,9 @@ export const ALL_LEVELS: Level[] = ["DEBUG", "INFO", "WARN", "ERROR", "FATAL"];
 export const sidebarWidthAtom = atom<number>(180);
 export const sidebarCollapsedAtom = atom<boolean>(false);
 
+/** "groups" shows one row per kind of message. */
+export const viewAtom = atom<"lines" | "groups">("lines");
+
 // ── Filters / search ──────────────────────────────────────────────
 export const searchAtom = atom<string>("");
 export const enabledLevelsAtom = atom<Level[]>([...ALL_LEVELS]);

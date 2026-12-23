@@ -11,13 +11,16 @@ import {
   excludePatternAtom,
   tailingAtom,
   activeEntryIdAtom,
+  viewAtom,
 } from "../state/atoms.js";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { useSidebarHost } from "@rightplace/applet-sdk/v2";
 import { useTabParams } from "../compat/useTabParams.js";
 import { useAppletCtx } from "../compat/appletCtx.js";
 import {
   Input,
   Button,
+  SegmentedToggle,
   useResize,
   ResizeHandle,
   ContextMenu,
@@ -28,6 +31,8 @@ import {
   Search,
   ChevronRight,
   ChevronDown,
+  ArrowDown,
+  ArrowUp,
   Circle,
   ScrollText,
   Plus,
@@ -36,12 +41,20 @@ import {
   PanelLeft,
   Globe,
   Unplug,
-  SlidersHorizontal,
+  ListFilter,
   Copy,
   ClipboardCopy,
   ArrowDownToLine,
 } from "lucide-react";
 import { invokeWordPressApi } from "../lib/wpApi.js";
+import { parseLogText, formatLogTime, type ParsedLogText } from "../lib/log-format.js";
+import { buildLogsFooter, logSourceLocation } from "../lib/logs-footer.js";
+import { LEVEL_CHIP, LEVEL_COLORS, LEVEL_LABEL, isErrorLevel } from "../lib/log-levels.js";
+import { groupKeyOf, groupLines, type LogGroup } from "../lib/log-groups.js";
+import { buildTimeline, findFrom, type TimeRange } from "../lib/log-timeline.js";
+import { GroupMessage, LogGroups } from "../components/LogGroups.js";
+import { LogTimeline } from "../components/LogTimeline.js";
+import { buildLogsSidebarModel, dispatchLogsSidebarAction } from "../lib/logs-host-sidebar.js";
 import AddLogEntryModal, { type LogEntry } from "../AddLogEntryModal";
 
 // ── Types ──────────────────────────────────────────────────────────────
@@ -52,27 +65,19 @@ interface LogLine {
   level: string | null;
   isJson: boolean;
   lineNumber: number;
+  parsed?: ParsedLogText;
 }
 
 type Level = "DEBUG" | "INFO" | "WARN" | "ERROR" | "FATAL";
 
 const ALL_LEVELS: Level[] = ["DEBUG", "INFO", "WARN", "ERROR", "FATAL"];
 
-const LEVEL_COLORS: Record<Level, string> = {
-  DEBUG: "bg-zinc-400",
-  INFO:  "bg-blue-400",
-  WARN:  "bg-yellow-400",
-  ERROR: "bg-red-400",
-  FATAL: "bg-red-500",
-};
-
-const LEVEL_BORDER: Record<Level, string> = {
-  DEBUG: "border-zinc-400",
-  INFO:  "border-blue-400",
-  WARN:  "border-yellow-400",
-  ERROR: "border-red-400",
-  FATAL: "border-red-500",
-};
+/** Adds the parsed parts; a level or time written in the line wins over the guess. */
+function withParsed(log: LogLine): LogLine {
+  if (log.isJson) return log;
+  const parsed = parseLogText(log.line);
+  return { ...log, parsed, level: parsed.level ?? log.level, timestamp: parsed.timestamp ?? log.timestamp };
+}
 
 const MAX_LINES = 50_000;
 const FLUSH_INTERVAL_MS = 100;
@@ -106,55 +111,19 @@ function parsePhpLogLine(raw: string, lineNumber: number): LogLine {
 // `App.tsx` via `defineAppletState`. Plain jotai hooks resolve to the
 // scoped store via the applet's <Provider>.
 
-// ── Syntax highlighting ────────────────────────────────────────────────
+// ── Message highlighting ───────────────────────────────────────────────
 
+// Only what a reader looks for: quoted paths and values, and links.
 function highlightLine(text: string): React.ReactNode[] {
-  const regex =
-    /("(?:[^"\\]|\\.)*")|(\b(?:https?|ftp):\/\/[^\s)>"]+)|((?:\d{1,3}\.){3}\d{1,3}(?::\d+)?)|(\b\d+(?:\.\d+)?(?:ms|s|m|h|d|MB|GB|KB|TB|%)?(?:\b|$))/g;
-
-  const parts: React.ReactNode[] = [];
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = regex.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(text.slice(lastIndex, match.index));
-    }
-
-    if (match[1]) {
-      parts.push(
-        <span key={match.index} className="page-resource-logs__hl-string text-green-400">
-          {match[1]}
-        </span>,
-      );
-    } else if (match[2]) {
-      parts.push(
-        <span key={match.index} className="page-resource-logs__hl-url text-blue-400">
-          {match[2]}
-        </span>,
-      );
-    } else if (match[3]) {
-      parts.push(
-        <span key={match.index} className="page-resource-logs__hl-ip text-cyan-400">
-          {match[3]}
-        </span>,
-      );
-    } else if (match[4]) {
-      parts.push(
-        <span key={match.index} className="page-resource-logs__hl-number text-orange-400">
-          {match[4]}
-        </span>,
-      );
-    }
-
-    lastIndex = match.index + match[0].length;
-  }
-
-  if (lastIndex < text.length) {
-    parts.push(text.slice(lastIndex));
-  }
-
-  return parts.length > 0 ? parts : [text];
+  return text.split(/("(?:[^"\\]|\\.)*"|\b(?:https?|ftp):\/\/[^\s)>"]+)/g).map((part, i) =>
+    i % 2 === 0 ? (
+      part
+    ) : (
+      <span key={i} className={`page-resource-logs__hl ${part.startsWith('"') ? "text-emerald-600" : "text-blue-500"}`}>
+        {part}
+      </span>
+    ),
+  );
 }
 
 // ── Log row ────────────────────────────────────────────────────────────
@@ -163,102 +132,112 @@ function LogRow({
   log,
   expanded,
   isNew,
+  isFocused,
   onToggleExpand,
   onContextMenu,
 }: {
   log: LogLine;
   expanded: boolean;
   isNew: boolean;
+  isFocused: boolean;
   onToggleExpand: () => void;
   onContextMenu: (e: React.MouseEvent) => void;
 }) {
   const level = log.level as Level | null;
-  const levelColor = level ? LEVEL_COLORS[level] : null;
+  const parsed = log.parsed;
 
-  const formattedTime = useMemo(() => {
-    if (log.timestamp == null) return null;
-    const d = new Date(log.timestamp);
-    return d.toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
-  }, [log.timestamp]);
-
-  const formattedJson = useMemo(() => {
-    if (!log.isJson || !expanded) return null;
-    try {
-      return JSON.stringify(JSON.parse(log.line), null, 2);
-    } catch {
-      return log.line;
-    }
-  }, [log.isJson, expanded, log.line]);
-
-  const jsonPreview = useMemo(() => {
-    if (!log.isJson) return log.line;
+  const json = useMemo(() => {
+    if (!log.isJson) return null;
     try {
       const obj = JSON.parse(log.line);
-      return String(obj.message || obj.msg || obj.error || log.line);
+      return {
+        preview: String(obj.message || obj.msg || obj.error || log.line),
+        pretty: JSON.stringify(obj, null, 2),
+      };
     } catch {
-      return log.line;
+      return null;
     }
   }, [log.isJson, log.line]);
 
-  const highlighted = useMemo(() => highlightLine(log.line), [log.line]);
-
-  const highlightedJson = useMemo(() => {
-    if (!formattedJson) return null;
-    return highlightLine(formattedJson);
-  }, [formattedJson]);
+  const message = useMemo(
+    () => highlightLine(json?.preview ?? parsed?.message ?? log.line),
+    [json, parsed, log.line],
+  );
 
   const isError = level === "ERROR" || level === "FATAL";
+  const chip = level ? LEVEL_CHIP[level] : undefined;
+  // There is something to open only when the row leaves part of the line out.
+  const canExpand = json !== null || (parsed != null && parsed.message !== log.line);
 
   return (
-    <div className="page-resource-logs__row group" onContextMenu={onContextMenu}>
+    <div className="page-resource-logs__row group border-b border-border/30" onContextMenu={onContextMenu}>
       <div
-        className={`page-resource-logs__row-main flex items-start leading-relaxed pr-3 py-px hover:bg-foreground/[0.03] ${
-          isError ? "bg-red-500/[0.03]" : ""
-        } ${isNew ? "bg-primary/[0.04]" : ""}`}
+        className={`page-resource-logs__row-main flex items-start gap-2 leading-relaxed pr-3 py-1 hover:bg-foreground/[0.03] ${
+          isError ? "bg-red-500/[0.04]" : ""
+        } ${isNew ? "bg-primary/[0.06]" : ""} ${isFocused ? "ring-2 ring-inset ring-primary" : ""}`}
       >
         {/* Level indicator bar */}
-        <div className="page-resource-logs__level-bar w-[3px] shrink-0 self-stretch mr-1">
-          {levelColor && (
-            <div className={`page-resource-logs__level-bar-fill w-full h-full ${levelColor} rounded-full`} />
+        <div className="page-resource-logs__level-bar w-[3px] shrink-0 self-stretch">
+          {level && level !== "INFO" && (
+            <div className={`page-resource-logs__level-bar-fill w-full h-full ${LEVEL_COLORS[level]} rounded-full`} />
           )}
         </div>
 
         {/* Line number */}
-        <span className="page-resource-logs__line-num shrink-0 text-right pr-3 opacity-70 select-none tabular-nums text-sm">
+        <span className="page-resource-logs__line-num shrink-0 w-10 text-right opacity-70 select-none tabular-nums text-sm">
           {log.lineNumber}
         </span>
 
+        <span className="page-resource-logs__expand-slot shrink-0 w-4">
+          {canExpand && (
+            <button
+              type="button"
+              onClick={onToggleExpand}
+              className="page-resource-logs__expand-btn inline-flex items-center align-middle opacity-70 hover:opacity-100 cursor-pointer"
+              aria-label={expanded ? "Hide details" : "Show details"}
+              aria-expanded={expanded}
+            >
+              {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            </button>
+          )}
+        </span>
+
         {/* Timestamp */}
-        {formattedTime && (
-          <span className="page-resource-logs__timestamp shrink-0 pr-3 opacity-70 tabular-nums">
-            {formattedTime}
+        {log.timestamp != null && (
+          <span className="page-resource-logs__timestamp shrink-0 whitespace-nowrap opacity-70 tabular-nums">
+            {formatLogTime(log.timestamp)}
           </span>
         )}
 
         {/* Message */}
-        <span className="page-resource-logs__message flex-1 min-w-0 break-all whitespace-pre-wrap">
-          {log.isJson ? (
-            <span className="page-resource-logs__json-toggle inline-flex items-center gap-1">
-              <button
-                type="button"
-                onClick={onToggleExpand}
-                className="page-resource-logs__expand-btn inline-flex items-center opacity-70 hover:opacity-100 cursor-pointer"
-                aria-label={expanded ? "Collapse JSON" : "Expand JSON"}
-              >
-                {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-              </button>
-              <span className="opacity-80">{jsonPreview}</span>
+        <span className="page-resource-logs__message flex-1 min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">
+          {chip && (
+            <span className={`page-resource-logs__level-chip inline-block rounded px-1.5 mr-1.5 font-medium ${chip}`}>
+              {LEVEL_LABEL[level!]}
             </span>
-          ) : (
-            highlighted
           )}
+          {parsed?.tags.map((tag, i) => (
+            <span key={i} className="page-resource-logs__tag inline-block rounded bg-foreground/[0.07] px-1.5 mr-1.5">
+              {tag}
+            </span>
+          ))}
+          {message}
         </span>
       </div>
 
-      {/* Expanded JSON — mono only here */}
-      {expanded && formattedJson && (
-        <div className="page-resource-logs__json-expanded ml-14 mr-3 mb-1 rounded bg-muted/30 p-3 whitespace-pre-wrap break-all overflow-x-auto border border-border/30">
-          {highlightedJson}
+      {expanded && canExpand && (
+        <div className="page-resource-logs__details ml-[76px] mr-3 mb-1.5 rounded-md bg-muted/40 border border-border/40 p-3 space-y-2 whitespace-pre-wrap [overflow-wrap:anywhere]">
+          {parsed != null && parsed.details.length > 0 && (
+            <dl className="page-resource-logs__details-list grid grid-cols-[auto_1fr] gap-x-3">
+              {parsed.details.map(([name, value]) => (
+                <div key={name} className="contents">
+                  <dt className="opacity-70">{name}</dt>
+                  <dd>{value}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          <div className="page-resource-logs__details-raw opacity-80">{json?.pretty ?? log.line}</div>
         </div>
       )}
     </div>
@@ -270,33 +249,34 @@ function LogRow({
 function LevelToggle({
   level,
   active,
+  count,
   onToggle,
 }: {
   level: Level;
   active: boolean;
+  count: number;
   onToggle: () => void;
 }) {
-  const bg = LEVEL_COLORS[level];
-  const border = LEVEL_BORDER[level];
-
   return (
     <button
       type="button"
       onClick={onToggle}
-      aria-label={`Filter ${level} logs`}
+      title={active ? `Hide ${LEVEL_LABEL[level]}` : `Show ${LEVEL_LABEL[level]}`}
+      aria-label={`${LEVEL_LABEL[level]}, ${count} lines`}
       aria-pressed={active}
-      className={`page-resource-logs__level-toggle inline-flex items-center gap-1 h-6 px-1.5 rounded-md border cursor-pointer select-none ${
-        active
-          ? `${border} bg-background`
-          : "border-border/40 bg-background opacity-70"
+      className={`page-resource-logs__level-toggle inline-flex shrink-0 items-center gap-1.5 h-6 px-1.5 rounded-md cursor-pointer select-none hover:bg-foreground/[0.06] ${
+        active ? "" : "opacity-70"
       }`}
     >
       <span
-        className={`page-resource-logs__level-dot w-2 h-2 rounded-full ${
-          active ? bg : "bg-muted-foreground/30"
+        className={`page-resource-logs__level-dot w-2 h-2 shrink-0 rounded-full ${
+          active ? LEVEL_COLORS[level] : "border border-current"
         }`}
       />
-      <span className={active ? "" : "line-through opacity-80"}>{level}</span>
+      <span className={`page-resource-logs__level-name hidden @3xl:inline ${active ? "" : "line-through"}`}>
+        {LEVEL_LABEL[level]}
+      </span>
+      <span className="page-resource-logs__level-count tabular-nums opacity-70">{count.toLocaleString()}</span>
     </button>
   );
 }
@@ -353,7 +333,7 @@ function AdvancedFilter({
       className="page-resource-logs__advanced-filter absolute top-full right-0 mt-1 z-40 w-[280px] rounded-lg border border-border/50 bg-popover/95 backdrop-blur-xl shadow-md shadow-black/15 p-3 space-y-3"
     >
       <div className="page-resource-logs__filter-section space-y-1">
-        <label className="page-resource-logs__filter-label block opacity-80 font-medium">Time Range</label>
+        <label className="page-resource-logs__filter-label block opacity-80 font-medium">Time of day</label>
         <div className="page-resource-logs__filter-time-row flex items-center gap-2">
           <Input
             size="sm"
@@ -374,12 +354,12 @@ function AdvancedFilter({
       </div>
 
       <div className="page-resource-logs__filter-section space-y-1">
-        <label className="page-resource-logs__filter-label block opacity-80 font-medium">Exclude Pattern</label>
+        <label className="page-resource-logs__filter-label block opacity-80 font-medium">Hide lines matching</label>
         <Input
           size="sm"
           value={excludePattern}
           onChange={(e) => onExcludePatternChange(e.target.value)}
-          placeholder="Regex to exclude..."
+          placeholder="Text or regular expression"
           className="page-resource-logs__filter-exclude"
         />
       </div>
@@ -422,6 +402,12 @@ export default function ResourceLogsPage() {
   const [timestampFrom, setTimestampFrom] = useAtom(timestampFromAtom);
   const [timestampTo, setTimestampTo] = useAtom(timestampToAtom);
   const [excludePattern, setExcludePattern] = useAtom(excludePatternAtom);
+
+  const [view, setView] = useAtom(viewAtom);
+  // What the person is looking into right now; not kept when the page or the log changes.
+  const [timeRange, setTimeRange] = useState<TimeRange | null>(null);
+  const [openGroup, setOpenGroup] = useState<LogGroup | null>(null);
+  const [focusedLine, setFocusedLine] = useState<number | null>(null);
 
   const [lines, setLines] = useState<LogLine[]>([]);
   const [connected, setConnected] = useState(false);
@@ -489,7 +475,7 @@ export default function ResourceLogsPage() {
 
   const flushBuffer = useCallback(() => {
     if (bufferRef.current.length === 0) return;
-    const batch = bufferRef.current;
+    const batch = bufferRef.current.map(withParsed);
     bufferRef.current = [];
 
     setLines((prev) => {
@@ -565,17 +551,16 @@ export default function ResourceLogsPage() {
   // ── Entry select handler ────────────────────────────────────────────
 
   const handleEntrySelect = useCallback((id: string) => {
-    setActiveEntryId((prev) => {
-      if (id === prev) return prev;
-      return id;
-    });
+    // Re-selecting the open source keeps its lines: the stream would not restart.
+    if (id === activeEntryId) return;
+    setActiveEntryId(id);
     setLines([]);
     setExpandedLines(new Set());
     setInitialDone(false);
     initialDoneRef.current = false;
     setTailing(true);
     setNewLineThreshold(0);
-  }, []);
+  }, [activeEntryId]);
 
   // ── Remove entry handler ────────────────────────────────────────────
 
@@ -621,6 +606,31 @@ export default function ResourceLogsPage() {
       console.error("[logs] Failed to remove entry:", err);
     }
   }, [ctx, resourceId]);
+
+  // ── Sources in the host's left sidebar ──────────────────────────────
+
+  const sidebarModel = useMemo(
+    () =>
+      resourceId
+        ? buildLogsSidebarModel({ entries, loading: loadingEntries, activeEntryId, isWordPress })
+        : null,
+    [resourceId, entries, loadingEntries, activeEntryId, isWordPress],
+  );
+
+  const { hostSidebar } = useSidebarHost({
+    ctx,
+    model: sidebarModel,
+    onAction: (action, host) =>
+      dispatchLogsSidebarAction(
+        action,
+        {
+          select: handleEntrySelect,
+          add: () => setShowAddModal(true),
+          remove: (id) => void handleRemoveEntry(id),
+        },
+        host,
+      ),
+  });
 
   // ── Start/stop log stream + listeners (local + API only) ─────────────
 
@@ -878,7 +888,13 @@ export default function ResourceLogsPage() {
 
   // ── Filtered lines ──────────────────────────────────────────────────
 
-  const filteredLines = useMemo(() => {
+  useEffect(() => {
+    setTimeRange(null);
+    setOpenGroup(null);
+    setFocusedLine(null);
+  }, [activeEntryId]);
+
+  const matchingLines = useMemo(() => {
     let result = lines;
 
     // Level filter
@@ -933,15 +949,70 @@ export default function ResourceLogsPage() {
       } catch {}
     }
 
+    // Time picked in the graph: lines without a time are not part of it.
+    if (timeRange) {
+      result = result.filter((l) => l.timestamp != null && l.timestamp >= timeRange.from && l.timestamp < timeRange.to);
+    }
+
     return result;
-  }, [lines, enabledLevels, search, timestampFrom, timestampTo, excludePattern]);
+  }, [lines, enabledLevels, search, timestampFrom, timestampTo, excludePattern, timeRange]);
+
+  const openGroupKey = openGroup?.key;
+  const filteredLines = useMemo(
+    () => (openGroupKey ? matchingLines.filter((l) => groupKeyOf(l) === openGroupKey) : matchingLines),
+    [matchingLines, openGroupKey],
+  );
+
+  const showGroups = view === "groups" && !openGroup;
+  const timeline = useMemo(() => buildTimeline(filteredLines), [filteredLines]);
+  const groups = useMemo(() => (showGroups ? groupLines(matchingLines) : []), [showGroups, matchingLines]);
+  const hasErrors = useMemo(() => filteredLines.some((l) => isErrorLevel(l.level)), [filteredLines]);
+
+  const levelCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const l of lines) if (l.level) counts[l.level] = (counts[l.level] ?? 0) + 1;
+    return counts;
+  }, [lines]);
+
+  // ── Global footer ────────────────────────────────────────────────────
+
+  const workspaces = ctx.sdk.workspaces;
+  const footerLabel = activeEntry ? logSourceLocation(activeEntry) : undefined;
+  // A modal or embedded mount gets no host sidebar and no global footer either.
+  const hostFooter = hostSidebar && typeof workspaces?.setFooter === "function";
+
+  // Lines arrive every 100 ms; the host asks for a few updates a second at most,
+  // so the newest content is sent on a trailing timer that new lines do not reset.
+  const footerRef = useRef<ReturnType<typeof buildLogsFooter> | null>(null);
+  const footerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    footerRef.current = buildLogsFooter({
+      label: footerLabel,
+      connected,
+      shown: filteredLines.length,
+      total: lines.length,
+    });
+    footerTimerRef.current ??= setTimeout(() => {
+      footerTimerRef.current = null;
+      void Promise.resolve(workspaces?.setFooter?.(footerRef.current)).catch(() => {});
+    }, 250);
+  }, [workspaces, footerLabel, connected, filteredLines.length, lines.length]);
+
+  useEffect(() => () => {
+    if (footerTimerRef.current) clearTimeout(footerTimerRef.current);
+    footerTimerRef.current = null;
+    void Promise.resolve(workspaces?.setFooter?.(null)).catch(() => {});
+  }, [workspaces]);
 
   // ── Virtual scrolling ────────────────────────────────────────────────
 
   const virtualizer = useVirtualizer({
     count: filteredLines.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => 24,
+    estimateSize: () => 30,
+    // Measured heights belong to the line, not to its place in the filtered list.
+    getItemKey: useCallback((index: number) => filteredLines[index]?.lineNumber ?? index, [filteredLines]),
     overscan: 30,
   });
 
@@ -962,9 +1033,14 @@ export default function ResourceLogsPage() {
     const el = scrollRef.current;
     if (!el) return;
 
+    // Only going up pauses: on its way down to the newest line the list also
+    // passes places that are not the bottom while rows are being measured.
+    let lastTop = el.scrollTop;
     const onScroll = () => {
+      const wentUp = el.scrollTop < lastTop;
+      lastTop = el.scrollTop;
       const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 50;
-      if (!atBottom && tailingRef.current) {
+      if (wentUp && !atBottom && tailingRef.current) {
         setTailing(false);
       }
     };
@@ -973,21 +1049,49 @@ export default function ResourceLogsPage() {
     return () => el.removeEventListener("scroll", onScroll);
   }, []);
 
-  // ── Re-measure virtualizer when filtered list changes ───────────────
-
+  // A newly picked time or group is read from its first line.
   useEffect(() => {
-    virtualizer.measure();
-  }, [filteredLines, virtualizer]);
+    if (timeRange || openGroup) scrollRef.current?.scrollTo({ top: 0 });
+  }, [timeRange, openGroup]);
 
   // ── Tail button handler ──────────────────────────────────────────────
 
   const handleTailToggle = useCallback(() => {
     const enabling = !tailingRef.current;
     setTailing(enabling);
+    // The newest line is outside a time picked in the graph.
+    if (enabling) setTimeRange(null);
     if (enabling && filteredLines.length > 0) {
       virtualizer.scrollToIndex(filteredLines.length - 1, { align: "end" });
     }
   }, [filteredLines.length, virtualizer]);
+
+  // ── Next / previous error ────────────────────────────────────────────
+
+  const goToError = useCallback((step: 1 | -1) => {
+    const range = virtualizer.range;
+    const focused = focusedLine === null ? -1 : filteredLines.findIndex((l) => l.lineNumber === focusedLine);
+    // Go on from the last one while it is on screen, otherwise from what is on screen.
+    const onScreen = range != null && focused >= range.startIndex && focused <= range.endIndex;
+    const start = onScreen ? focused : step === 1 ? (range?.startIndex ?? 0) - 1 : (range?.endIndex ?? 0) + 1;
+    const index = findFrom(filteredLines.length, start, step, (i) => isErrorLevel(filteredLines[i]!.level));
+    if (index < 0) return;
+    setTailing(false);
+    setFocusedLine(filteredLines[index]!.lineNumber);
+    virtualizer.scrollToIndex(index, { align: "center" });
+  }, [filteredLines, focusedLine, setTailing, virtualizer]);
+
+  useEffect(() => {
+    if (showGroups || showAddModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== "KeyE" || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+      if ((e.target as Element | null)?.closest?.("input, textarea, [contenteditable]")) return;
+      e.preventDefault();
+      goToError(e.shiftKey ? -1 : 1);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [goToError, showGroups, showAddModal]);
 
   // ── Render ───────────────────────────────────────────────────────────
 
@@ -1002,8 +1106,8 @@ export default function ResourceLogsPage() {
   return (
     <>
       <div className="page-resource-logs flex h-full bg-background">
-        {/* Left column: entry list (collapsible + resizable) */}
-        {!sidebarCollapsed && (
+        {/* Left column: only where the host has no sidebar for this page (modal or embedded mount) */}
+        {!hostSidebar && !sidebarCollapsed && (
           <div
             className="page-resource-logs__sidebar relative shrink-0 border-r border-border/40 flex flex-col overflow-hidden"
             style={{ width: sidebarWidth }}
@@ -1099,8 +1203,12 @@ export default function ResourceLogsPage() {
         {/* Right column: viewer */}
         <div className="page-resource-logs__viewer flex-1 min-w-0 flex flex-col">
           {/* Toolbar */}
-          <div className="page-resource-logs__toolbar flex items-center gap-1.5 px-2 py-1 border-b border-border/40 shrink-0 select-none">
-            {sidebarCollapsed && (
+          <div className="page-resource-logs__toolbar-container @container relative z-20 shrink-0">
+          <div
+            className="page-resource-logs__toolbar flex items-center gap-1.5 pl-3 pr-2 border-b border-border/40 select-none"
+            style={{ height: "var(--toolbar-height, 32px)" }}
+          >
+            {!hostSidebar && sidebarCollapsed && (
               <button
                 type="button"
                 onClick={toggleSidebar}
@@ -1112,43 +1220,104 @@ export default function ResourceLogsPage() {
             )}
 
             {/* Search */}
-            <div className="page-resource-logs__search relative flex-1 max-w-[220px]">
-              <Search size={13} className="absolute left-2 top-1/2 -translate-y-1/2 opacity-70 pointer-events-none" />
-              <Input
-                size="sm"
+            <div className="page-resource-logs__search flex flex-1 min-w-0 items-center gap-2">
+              <Search size={14} className="shrink-0 opacity-70" />
+              <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Filter..."
-                className="page-resource-logs__search-input pl-7"
+                onKeyDown={(e) => {
+                  if (e.key === "Escape" && search) setSearch("");
+                }}
+                placeholder="Search logs"
+                aria-label="Search logs"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                className="page-resource-logs__search-input min-w-0 flex-1 bg-transparent outline-none placeholder:text-foreground/70"
               />
+              {filteredLines.length !== lines.length && (
+                <span className="page-resource-logs__match-count shrink-0 tabular-nums opacity-70">
+                  {filteredLines.length.toLocaleString()} of {lines.length.toLocaleString()}
+                </span>
+              )}
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch("")}
+                  className="page-resource-logs__search-clear shrink-0 rounded p-0.5 cursor-pointer hover:bg-foreground/[0.06]"
+                  aria-label="Clear search"
+                >
+                  <X size={14} />
+                </button>
+              )}
             </div>
 
-            {/* Level toggles */}
-            <div className="page-resource-logs__level-filters flex items-center gap-0.5">
-              {ALL_LEVELS.map((level) => (
+            <SegmentedToggle<"lines" | "groups">
+              value={openGroup ? "lines" : view}
+              onChange={(next) => {
+                setView(next);
+                setOpenGroup(null);
+              }}
+              options={[
+                { value: "lines", label: "Lines", title: "Every line" },
+                { value: "groups", label: "Groups", title: "One row per kind of message" },
+              ]}
+              className="page-resource-logs__view-toggle shrink-0"
+              aria-label="View"
+            />
+
+            {/* Levels in this log; a hidden level stays so it can be shown again */}
+            <div className="page-resource-logs__level-filters flex shrink-0 items-center">
+              {ALL_LEVELS.filter((level) => levelCounts[level] || !enabledLevels.has(level)).map((level) => (
                 <LevelToggle
                   key={level}
                   level={level}
                   active={enabledLevels.has(level)}
+                  count={levelCounts[level] ?? 0}
                   onToggle={() => toggleLevel(level)}
                 />
               ))}
             </div>
 
+            {hasErrors && !showGroups && (
+              <div className="page-resource-logs__error-nav flex shrink-0 items-center">
+                <button
+                  type="button"
+                  onClick={() => goToError(-1)}
+                  title="Previous error (Shift+E)"
+                  aria-label="Previous error"
+                  className="page-resource-logs__error-previous flex h-6 items-center rounded-md px-1 cursor-pointer hover:bg-foreground/[0.06]"
+                >
+                  <ArrowUp size={14} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => goToError(1)}
+                  title="Next error (E)"
+                  aria-label="Next error"
+                  className="page-resource-logs__error-next flex h-6 items-center rounded-md px-1 cursor-pointer hover:bg-foreground/[0.06]"
+                >
+                  <ArrowDown size={14} />
+                </button>
+              </div>
+            )}
+
             {/* Advanced filter */}
-            <div className="page-resource-logs__advanced-filter-wrap relative">
+            <div className="page-resource-logs__advanced-filter-wrap relative shrink-0">
               <button
                 ref={advancedFilterBtnRef}
                 type="button"
                 onClick={() => setShowAdvancedFilter((v) => !v)}
-                className={`page-resource-logs__advanced-filter-btn p-1 rounded-md cursor-pointer ${
+                className={`page-resource-logs__advanced-filter-btn flex h-6 items-center px-1.5 rounded-md cursor-pointer ${
                   hasAdvancedFilter
                     ? "bg-primary/10 text-primary"
-                    : "opacity-70 hover:opacity-100 hover:bg-accent/30"
+                    : "hover:bg-foreground/[0.06]"
                 }`}
-                aria-label="Advanced filters"
+                title="Time and exclude filters"
+                aria-label="Time and exclude filters"
               >
-                <SlidersHorizontal size={14} />
+                <ListFilter size={14} />
               </button>
               <AdvancedFilter
                 open={showAdvancedFilter}
@@ -1163,44 +1332,89 @@ export default function ResourceLogsPage() {
               />
             </div>
 
-            {/* Spacer + status + tail */}
-            <div className="page-resource-logs__toolbar-right flex items-center gap-2 ml-auto">
-              <span className="page-resource-logs__connection-status flex items-center gap-1 opacity-70">
+            {/* One control: "Live" while following, otherwise the way back to the newest line */}
+            <button
+              type="button"
+              onClick={handleTailToggle}
+              title={tailing ? "Pause" : "Go to the newest line and follow"}
+              className={`page-resource-logs__tail-btn inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 font-medium cursor-pointer ${
+                tailing ? "hover:bg-foreground/[0.06]" : "bg-primary/10 text-primary hover:bg-primary/15"
+              }`}
+            >
+              {tailing ? (
                 <Circle
-                  size={6}
+                  size={8}
                   className={connected ? "fill-emerald-500 text-emerald-500" : "fill-red-400 text-red-400"}
                 />
-                {connected ? "Live" : "Off"}
-              </span>
-
-              <Button
-                variant={tailing ? "default" : "outline"}
-                size="sm"
-                onClick={handleTailToggle}
-                className="page-resource-logs__tail-btn h-6 px-2"
-              >
-                {tailing ? "Tailing" : "Paused"}
-              </Button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setTailing(true);
-                  if (filteredLines.length > 0) {
-                    virtualizer.scrollToIndex(filteredLines.length - 1, { align: "end" });
-                  }
-                }}
-                className="page-resource-logs__jump-latest p-1 rounded-md opacity-70 hover:opacity-100 hover:bg-accent/30 cursor-pointer"
-                aria-label="Jump to latest"
-              >
+              ) : (
                 <ArrowDownToLine size={14} />
-              </button>
-            </div>
+              )}
+              {tailing ? (connected ? "Live" : "Disconnected") : "Latest"}
+            </button>
           </div>
+          </div>
+
+          {timeline && (
+            <LogTimeline
+              slices={timeline}
+              onSelect={(range) => {
+                setTailing(false);
+                setTimeRange(range);
+              }}
+            />
+          )}
+
+          {(timeRange || openGroup) && (
+            <div className="page-resource-logs__scope flex shrink-0 items-center gap-2 border-b border-border/40 px-3 py-1">
+              {timeRange && (
+                <span className="page-resource-logs__scope-time inline-flex shrink-0 items-center gap-1 rounded-md bg-primary/10 pl-2 pr-1 tabular-nums text-primary">
+                  {formatLogTime(timeRange.from)} – {formatLogTime(timeRange.to)}
+                  <button
+                    type="button"
+                    onClick={() => setTimeRange(null)}
+                    className="cursor-pointer rounded p-0.5 hover:bg-primary/15"
+                    aria-label="Show all times"
+                  >
+                    <X size={13} />
+                  </button>
+                </span>
+              )}
+              {openGroup && (
+                <span className="page-resource-logs__scope-group inline-flex min-w-0 items-center gap-1 rounded-md bg-primary/10 pl-2 pr-1 text-primary">
+                  <span className="truncate"><GroupMessage parts={openGroup.parts} /></span>
+                  <button
+                    type="button"
+                    onClick={() => setOpenGroup(null)}
+                    className="shrink-0 cursor-pointer rounded p-0.5 hover:bg-primary/15"
+                    aria-label="Back to all groups"
+                  >
+                    <X size={13} />
+                  </button>
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* The lines stay mounted under the groups, so their measured heights and place are kept. */}
+          <div className="page-resource-logs__content relative flex min-h-0 flex-1 flex-col">
+          {showGroups && matchingLines.length > 0 && (
+            <div className="page-resource-logs__groups-scroll absolute inset-0 z-10 overflow-y-auto bg-background">
+              <LogGroups
+                groups={groups}
+                range={timeline && { from: timeline[0]!.from, to: timeline[timeline.length - 1]!.to }}
+                resourceId={resourceId}
+                onOpen={(group) => {
+                  setTailing(false);
+                  setOpenGroup(group);
+                }}
+              />
+            </div>
+          )}
 
           {/* Log lines */}
           <div
             ref={scrollRef}
+            inert={showGroups && matchingLines.length > 0}
             className="page-resource-logs__lines flex-1 overflow-y-auto overflow-x-hidden"
           >
             {filteredLines.length === 0 && initialDone ? (
@@ -1233,6 +1447,7 @@ export default function ResourceLogsPage() {
                         log={log}
                         expanded={expandedLines.has(log.lineNumber)}
                         isNew={isNew}
+                        isFocused={log.lineNumber === focusedLine}
                         onToggleExpand={() => toggleExpanded(log.lineNumber)}
                         onContextMenu={(e) => handleRowContextMenu(e, log)}
                       />
@@ -1242,17 +1457,17 @@ export default function ResourceLogsPage() {
               </div>
             )}
           </div>
-
+          </div>
         </div>
       </div>
 
-      {/* Status row: a framed page draws its own footer. */}
-      <div
+      {/* Status row: only where the host's global footer is not available. */}
+      {!hostFooter && <div
         className="page-resource-logs__footer flex items-center justify-between gap-3 border-t border-border px-3"
         style={{ height: "var(--toolbar-height, 32px)" }}
       >
         <span className="page-resource-logs__footer-left flex items-center gap-3 truncate">
-          {activeEntry?.label && <span className="page-resource-logs__footer-label truncate">{activeEntry.label}</span>}
+          {footerLabel && <span className="page-resource-logs__footer-label truncate">{footerLabel}</span>}
           <span className="page-resource-logs__footer-status flex items-center gap-1">
             <Circle
               size={6}
@@ -1266,7 +1481,7 @@ export default function ResourceLogsPage() {
             ? `${lines.length.toLocaleString()} lines`
             : `${filteredLines.length.toLocaleString()} / ${lines.length.toLocaleString()} lines`}
         </span>
-      </div>
+      </div>}
 
       {/* Context menu */}
       <ContextMenu state={ctxMenu} onClose={() => setCtxMenu(null)} />
