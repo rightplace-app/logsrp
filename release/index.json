@@ -1,9 +1,22 @@
 {
   "appletId": "@rightplace/logs",
-  "current": "0.3.0",
+  "current": "0.11.0",
   "packageId": "rightplace.logs",
   "schema": 1,
   "versions": {
+    "0.11.0": {
+      "commit": "76b73ef8a28a6f1f6fc4d3eaa835939e97e6770b",
+      "crateSet": "1.93.0-2",
+      "file": "0.11.0/rightplace.logs-0.11.0.rpbundle.zip",
+      "kit": {
+        "digest": "b7683eeed58d873e8fae3bb71e09f95ff04476a04b93a83af4093f102db2c1a4",
+        "version": "0.1.0"
+      },
+      "minHostVersion": "1.0.0-rc.20",
+      "sha256": "bee80d95f117928c88d3df13964f486c00bd687b40278c5d7146e378569010a7",
+      "signed": true,
+      "size": 175836
+    },
     "0.3.0": {
       "commit": "68a0f1c36c50a4d483da81f38064592c9c017ba0",
       "crateSet": "1.93.0-2",
