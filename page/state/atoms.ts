@@ -11,6 +11,9 @@
 
 import { atom } from "jotai";
 
+import type { Bookmark } from "../lib/bookmarks.js";
+import type { Alerts } from "../lib/error-alerts.js";
+
 export type Level = "DEBUG" | "INFO" | "WARN" | "ERROR" | "FATAL";
 
 export const ALL_LEVELS: Level[] = ["DEBUG", "INFO", "WARN", "ERROR", "FATAL"];
@@ -18,6 +21,9 @@ export const ALL_LEVELS: Level[] = ["DEBUG", "INFO", "WARN", "ERROR", "FATAL"];
 // ── Layout ─────────────────────────────────────────────────────────
 export const sidebarWidthAtom = atom<number>(180);
 export const sidebarCollapsedAtom = atom<boolean>(false);
+
+/** Sections of the sidebar that are closed. */
+export const closedSectionsAtom = atom<string[]>([]);
 
 /** "groups" shows one row per kind of message. */
 export const viewAtom = atom<"lines" | "groups">("lines");
@@ -33,3 +39,8 @@ export const excludePatternAtom = atom<string>("");
 // ── Tail + selection ──────────────────────────────────────────────
 export const tailingAtom = atom<boolean>(true);
 export const activeEntryIdAtom = atom<string | null>(null);
+
+// ── Kept on this device ───────────────────────────────────────────
+export const bookmarksAtom = atom<Bookmark[]>([]);
+/** The logs whose new errors the person is told about, by entry id. */
+export const alertsAtom = atom<Alerts>({});

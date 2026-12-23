@@ -16,6 +16,9 @@ import {
 import {
   sidebarWidthAtom,
   sidebarCollapsedAtom,
+  closedSectionsAtom,
+  bookmarksAtom,
+  alertsAtom,
   viewAtom,
   searchAtom,
   enabledLevelsAtom,
@@ -29,7 +32,7 @@ import {
 
 export interface UseLogsAppletStateResult {
   state: AppletStateApi;
-  /** False until the first `hydrate()` resolves. */
+  /** False until the first `hydrate()` ends. */
   hydrated: boolean;
 }
 
@@ -48,6 +51,9 @@ export function useLogsAppletState(
       atoms: {
         sidebarWidth: sidebarWidthAtom,
         sidebarCollapsed: sidebarCollapsedAtom,
+        closedSections: closedSectionsAtom,
+        bookmarks: bookmarksAtom,
+        alerts: alertsAtom,
         view: viewAtom,
         search: searchAtom,
         enabledLevels: enabledLevelsAtom,
@@ -66,7 +72,7 @@ export function useLogsAppletState(
 
   useEffect(() => {
     let cancelled = false;
-    state.hydrate().then(() => { if (!cancelled) setHydrated(true); });
+    state.hydrate().catch(() => {}).then(() => { if (!cancelled) setHydrated(true); });
     return () => {
       cancelled = true;
       // Cleanup may run for StrictMode dev double-invoke (not a real

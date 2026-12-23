@@ -15,10 +15,11 @@ interface Props {
 
 export default function App({ ctx }: Props) {
   const sessionId = ctx.resourceId ?? "logs";
-  const { state } = useLogsAppletState(ctx, `logs:doc:${sessionId}`);
+  const { state, hydrated } = useLogsAppletState(ctx, `logs:doc:${sessionId}`);
   return (
     <state.Provider>
-      <LogsPage />
+      {/* Without what was kept, every error in a watched log would look new. */}
+      {hydrated && <LogsPage />}
     </state.Provider>
   );
 }

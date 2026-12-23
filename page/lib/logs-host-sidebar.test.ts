@@ -7,7 +7,12 @@ const entries = [
   { id: "c", label: "debug.log", source: "wordpress" as const },
 ];
 
-const handlers = () => ({ select: vi.fn(), add: vi.fn(), remove: vi.fn() });
+const handlers = () => ({
+  select: vi.fn(), add: vi.fn(), remove: vi.fn(),
+  isWatched: vi.fn((): boolean | null => null), toggleWatched: vi.fn(),
+  applySearch: vi.fn(), updateSearch: vi.fn((): (() => void) | null => null), renameSearch: vi.fn(), removeSearch: vi.fn(),
+  openBookmark: vi.fn(), copyBookmark: vi.fn(), removeBookmark: vi.fn(), toggleSection: vi.fn(),
+});
 const host = () => ({ presentMenu: vi.fn() });
 
 describe("buildLogsSidebarModel", () => {
@@ -36,6 +41,42 @@ describe("buildLogsSidebarModel", () => {
       text: "No log sources. Add a PHP error log from this WordPress site to start monitoring.",
       action: { id: "add", label: "Add Log" },
     }]);
+  });
+});
+
+describe("saved searches, bookmarks and watched logs", () => {
+  const base = { entries, loading: false, activeEntryId: "a", isWordPress: false };
+
+  it("adds a section only when it has something in it", () => {
+    expect(buildLogsSidebarModel({ ...base, searches: [], bookmarks: [] }).body).toHaveLength(1);
+    const { body } = buildLogsSidebarModel({
+      ...base,
+      searches: [{ id: "s1", name: "Timeouts" }],
+      activeSearchId: "s1",
+      bookmarks: [{ key: "k", entryId: "a", message: "Out of memory", line: "x", timestamp: null, level: "FATAL" }],
+      closedSections: ["bookmarksSection"],
+    });
+    expect(body[1]).toMatchObject({ label: "Saved searches", collapsed: false, content: { selected: ["s1"], items: [{ id: "s1", label: "Timeouts" }] } });
+    expect(body[2]).toMatchObject({ label: "Bookmarks", collapsed: true, content: { items: [{ id: "k", label: "Out of memory", description: "app.log", iconTone: "red" }] } });
+  });
+
+  it("marks a watched log, with the number of new errors", () => {
+    const list = buildLogsSidebarModel({ ...base, watched: { a: 2, b: 0 } }).body[0]!;
+    if (list.type !== "list") throw new Error("no list");
+    expect(list.items.map((i) => i.badges?.map((b) => b.text ?? b.icon))).toEqual([["2", "Bell"], ["Bell"], undefined]);
+  });
+
+  it("routes the rows of each section", () => {
+    const h = handlers();
+    dispatchLogsSidebarAction({ type: "select", blockId: "searches", id: "s1", ids: ["s1"], modified: false }, h, host());
+    dispatchLogsSidebarAction({ type: "select", blockId: "bookmarks", id: "k", ids: ["k"], modified: false }, h, host());
+    dispatchLogsSidebarAction({ type: "itemAction", blockId: "bookmarks", id: "k", actionId: "removeBookmark" }, h, host());
+    dispatchLogsSidebarAction({ type: "sectionToggle", id: "searchesSection", collapsed: true }, h, host());
+    expect(h.applySearch).toHaveBeenCalledWith("s1");
+    expect(h.openBookmark).toHaveBeenCalledWith("k");
+    expect(h.removeBookmark).toHaveBeenCalledWith("k");
+    expect(h.toggleSection).toHaveBeenCalledWith("searchesSection", true);
+    expect(h.select).not.toHaveBeenCalled();
   });
 });
 

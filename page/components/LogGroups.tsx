@@ -3,7 +3,15 @@ import type { Level } from "../state/atoms.js";
 import { LEVEL_CHIP, LEVEL_COLORS, LEVEL_LABEL } from "../lib/log-levels.js";
 import { formatLogTime } from "../lib/log-format.js";
 import type { LogGroup, MessagePart } from "../lib/log-groups.js";
+import type { KindState } from "../lib/error-alerts.js";
 import { countInParts, type TimeRange } from "../lib/log-timeline.js";
+
+const MARK: Record<Exclude<KindState, "known">, { label: string; title: string; className: string }> = {
+  new: { label: "New", title: "Not seen in this log before", className: "bg-primary/10 text-primary" },
+  again: { label: "Came back", title: "It was marked as resolved", className: "bg-primary/10 text-primary" },
+  resolved: { label: "Resolved", title: "You are notified if it comes back", className: "bg-emerald-500/10 text-emerald-600" },
+  muted: { label: "Muted", title: "You are not notified of it", className: "bg-foreground/[0.07]" },
+};
 
 const MAX_SHOWN = 300;
 const BARS = 24;
@@ -48,6 +56,7 @@ export function LogGroups({
   groups,
   range,
   resourceId,
+  markOf,
   onOpen,
   onContextMenu,
 }: {
@@ -55,6 +64,7 @@ export function LogGroups({
   groups: LogGroup[] | null;
   range: TimeRange | null;
   resourceId: string;
+  markOf: (group: LogGroup) => KindState | undefined;
   onOpen: (group: LogGroup) => void;
   onContextMenu: (event: React.MouseEvent, group: LogGroup) => void;
 }) {
@@ -64,6 +74,8 @@ export function LogGroups({
       {groups.slice(0, MAX_SHOWN).map((group) => {
         const level = group.level as Level | null;
         const chip = level ? LEVEL_CHIP[level] : undefined;
+        const state = markOf(group);
+        const mark = state && state !== "known" ? MARK[state] : undefined;
         return (
           <button
             key={group.key}
@@ -85,6 +97,11 @@ export function LogGroups({
               {group.count.toLocaleString()}
             </span>
             <span className="page-resource-logs__group-message min-w-0 flex-1 [overflow-wrap:anywhere]">
+              {mark && (
+                <span title={mark.title} className={`page-resource-logs__group-mark mr-1.5 inline-block rounded px-1.5 font-medium ${mark.className}`}>
+                  {mark.label}
+                </span>
+              )}
               {chip && (
                 <span className={`mr-1.5 inline-block rounded px-1.5 font-medium ${chip}`}>{LEVEL_LABEL[level!]}</span>
               )}

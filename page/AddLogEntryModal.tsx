@@ -16,6 +16,7 @@ import {
 import { FolderOpen, Globe, Loader2, Play, Plus, X } from "lucide-react";
 import { pathBasename, pathDirname } from "./compat/pathUtils.js";
 import { groupLogFiles, isAbsoluteLogPath, type DiscoveredLogSource } from "./lib/log-file-list.js";
+import { updateConfig } from "./lib/logs-config.js";
 import { useAppletCtx } from "./compat/appletCtx.js";
 
 // ── Types ──────────────────────────────────────────────────────────────
@@ -291,9 +292,7 @@ export default function AddLogEntryModal({
         ...endpoints.map(({ entry }) => entry),
       ];
 
-      await appletCtx.sdk.resources!.update(resourceId, {
-        configJson: JSON.stringify({ entries: [...existingEntries, ...newEntries] }),
-      });
+      await updateConfig(appletCtx, resourceId, () => ({ entries: [...existingEntries, ...newEntries] }));
 
       onEntriesAdded(newEntries);
       onClose();

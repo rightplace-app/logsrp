@@ -22,6 +22,7 @@ export interface LogGroup {
   key: string;
   level: string | null;
   tags: string[];
+  sourceId?: string;
   sourceLabel?: string;
   /** A value that is the same in every line of the group is given as fixed text. */
   parts: MessagePart[];
@@ -130,7 +131,7 @@ export function createGrouper(): { add(log: GroupableLine): void; result(): LogG
       let group = groups.get(key);
       if (!group) {
         group = {
-          key, level: log.level, tags: log.parsed?.tags ?? [], sourceLabel: log.sourceLabel, parts, count: 0,
+          key, level: log.level, tags: log.parsed?.tags ?? [], sourceId: log.sourceId, sourceLabel: log.sourceLabel, parts, count: 0,
           lastTimestamp: null, timestamps: [], varies: parts.map(() => false),
         };
         groups.set(key, group);

@@ -12,6 +12,8 @@ import {
   tailingAtom,
   activeEntryIdAtom,
   viewAtom,
+  closedSectionsAtom,
+  bookmarksAtom,
 } from "../state/atoms.js";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useSidebarHost } from "@rightplace/applet-sdk/v2";
@@ -48,6 +50,11 @@ import {
   Copy,
   ClipboardCopy,
   ArrowDownToLine,
+  Bell,
+  BellOff,
+  Bookmark as BookmarkIcon,
+  Check,
+  Star,
 } from "lucide-react";
 import { invokeWordPressApi } from "../lib/wpApi.js";
 import { formatLogTime } from "../lib/log-format.js";
@@ -56,11 +63,21 @@ import { copyForAgent, groupContext, lineContext, type LogContext } from "../lib
 import { buildLogsFooter, logSourceLocation } from "../lib/logs-footer.js";
 import { LEVEL_CHIP, LEVEL_COLORS, LEVEL_LABEL, isErrorLevel } from "../lib/log-levels.js";
 import { useLogGroups } from "../lib/use-log-groups.js";
+import { bookmarkKey, makeBookmark, type Bookmark } from "../lib/bookmarks.js";
+import { isUnseen, kindId, unseenCount, type KindState } from "../lib/error-alerts.js";
+import { useErrorAlerts, useKeepPage, useLinkedLog } from "../lib/use-error-alerts.js";
+import { createLineGate, streamSource } from "../lib/log-stream.js";
+import { updateConfig } from "../lib/logs-config.js";
+import {
+  describeConditions, hasConditions, NO_CONDITIONS, readSearches, sameConditions, type SavedSearch, type SearchConditions,
+} from "../lib/saved-searches.js";
+import { ErrorWatch } from "../components/ErrorWatch.js";
+import { SearchNameModal } from "../components/SearchNameModal.js";
 import { groupKeyOf, type LogGroup } from "../lib/log-groups.js";
 import { buildTimeline, findFrom, type TimeRange } from "../lib/log-timeline.js";
 import { GroupMessage, LogGroups } from "../components/LogGroups.js";
 import { LogTimeline } from "../components/LogTimeline.js";
-import { ALL_LOGS_ID, buildLogsSidebarModel, dispatchLogsSidebarAction } from "../lib/logs-host-sidebar.js";
+import { ALL_LOGS_ID, buildLogsSidebarModel, dispatchLogsSidebarAction, type LogsSidebarHandlers } from "../lib/logs-host-sidebar.js";
 import AddLogEntryModal, { type LogEntry } from "../AddLogEntryModal";
 
 // ── Types ──────────────────────────────────────────────────────────────
@@ -74,6 +91,8 @@ const FLUSH_INTERVAL_MS = 100;
 /** Reading waiting lines may take this much of each interval, so a long log does not hold the page. */
 const READ_BUDGET_MS = 40;
 const NEW_LINE_WINDOW_MS = 2000;
+const MAX_BOOKMARKS = 500;
+const CLOSE_WAIT_MS = 3000;
 
 // ── PHP log line parser ─────────────────────────────────────────────────
 
@@ -125,6 +144,8 @@ function LogRow({
   expanded,
   isNew,
   isFocused,
+  isBookmarked,
+  onToggleBookmark,
   onToggleExpand,
   onContextMenu,
   onCopyForAgent,
@@ -133,6 +154,8 @@ function LogRow({
   expanded: boolean;
   isNew: boolean;
   isFocused: boolean;
+  isBookmarked: boolean;
+  onToggleBookmark: () => void;
   onToggleExpand: () => void;
   onContextMenu: (e: React.MouseEvent) => void;
   onCopyForAgent: () => void;
@@ -176,6 +199,21 @@ function LogRow({
             <div className={`page-resource-logs__level-bar-fill w-full h-full ${LEVEL_COLORS[level]} rounded-full`} />
           )}
         </div>
+
+        <span className="page-resource-logs__bookmark-slot -mr-1 w-4 shrink-0">
+          <button
+            type="button"
+            onClick={onToggleBookmark}
+            title={isBookmarked ? "Remove bookmark" : "Bookmark this line"}
+            aria-label={isBookmarked ? "Remove bookmark" : "Bookmark this line"}
+            aria-pressed={isBookmarked}
+            className={`page-resource-logs__bookmark inline-flex cursor-pointer items-center align-middle ${
+              isBookmarked ? "text-primary" : "invisible opacity-70 hover:opacity-100 group-hover:visible"
+            }`}
+          >
+            <BookmarkIcon size={13} className={isBookmarked ? "fill-current" : ""} />
+          </button>
+        </span>
 
         {/* Line number */}
         <span className="page-resource-logs__line-num shrink-0 w-10 text-right opacity-70 select-none tabular-nums text-sm">
@@ -225,7 +263,7 @@ function LogRow({
       </div>
 
       {expanded && canExpand && (
-        <div className="page-resource-logs__details ml-[76px] mr-3 mb-1.5 rounded-md bg-muted/40 border border-border/40 p-3 space-y-2 whitespace-pre-wrap [overflow-wrap:anywhere]">
+        <div className="page-resource-logs__details ml-[100px] mr-3 mb-1.5 rounded-md bg-muted/40 border border-border/40 p-3 space-y-2 whitespace-pre-wrap [overflow-wrap:anywhere]">
           {parsed != null && parsed.details.length > 0 && (
             <dl className="page-resource-logs__details-list grid grid-cols-[auto_1fr] gap-x-3">
               {parsed.details.map(([name, value]) => (
@@ -385,6 +423,41 @@ function AdvancedFilter({
   );
 }
 
+// ── Row of the page's own sidebar ──────────────────────────────────────
+
+function SidebarRow({
+  label,
+  icon: Icon,
+  active = false,
+  removeLabel,
+  onSelect,
+  onRemove,
+}: {
+  label: string;
+  icon: typeof Search;
+  active?: boolean;
+  removeLabel: string;
+  onSelect: () => void;
+  onRemove: () => void;
+}) {
+  return (
+    <div className={`page-resource-logs__sidebar-row group flex w-full items-center gap-1.5 px-2 py-1 ${active ? "bg-accent/60" : "hover:bg-accent/30"}`}>
+      <button type="button" onClick={onSelect} className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5">
+        <Icon size={12} className="shrink-0 opacity-70" />
+        <span className="truncate">{label}</span>
+      </button>
+      <button
+        type="button"
+        onClick={onRemove}
+        aria-label={removeLabel}
+        className="invisible shrink-0 cursor-pointer rounded p-0.5 opacity-70 hover:opacity-100 group-hover:visible"
+      >
+        <X size={11} />
+      </button>
+    </div>
+  );
+}
+
 // ── Main page component ────────────────────────────────────────────────
 
 export default function ResourceLogsPage() {
@@ -407,6 +480,11 @@ export default function ResourceLogsPage() {
   const [excludePattern, setExcludePattern] = useAtom(excludePatternAtom);
 
   const [view, setView] = useAtom(viewAtom);
+  const [closedSections, setClosedSections] = useAtom(closedSectionsAtom);
+  const [bookmarks, setBookmarks] = useAtom(bookmarksAtom);
+  const [searches, setSearches] = useState<SavedSearch[]>([]);
+  /** The name dialog: for the conditions in use, or for a saved search. */
+  const [naming, setNaming] = useState<{ rename?: SavedSearch } | null>(null);
   // What the person is looking into right now; not kept when the page or the log changes.
   const [timeRange, setTimeRange] = useState<TimeRange | null>(null);
   const [openGroup, setOpenGroup] = useState<LogGroup | null>(null);
@@ -440,6 +518,8 @@ export default function ResourceLogsPage() {
   const placesRef = useRef(new Map<string, number>());
   /** Core has sent what the logs held when they were opened; the page may still be reading it. */
   const allSentRef = useRef(false);
+  /** Settles when the log that was open before is closed (a host with one stream). */
+  const closingRef = useRef<Promise<void>>(Promise.resolve());
   const flushTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const tailingRef = useRef(tailing);
   tailingRef.current = tailing;
@@ -458,10 +538,23 @@ export default function ResourceLogsPage() {
   const streamable = useMemo(() => entries.filter((e) => e.source !== "wordpress"), [entries]);
   const canShowAll = canStream && streamable.length > 1;
   const showAll = canShowAll && activeEntryId === ALL_LOGS_ID;
+  // Adding or removing another log must not open the shown one again.
+  const shownTogether = showAll ? streamable : null;
   const followed = useMemo(
-    () => (showAll ? streamable : activeEntry && activeEntry.source !== "wordpress" ? [activeEntry] : []),
-    [showAll, streamable, activeEntry],
+    () => shownTogether ?? (activeEntry && activeEntry.source !== "wordpress" ? [activeEntry] : []),
+    [shownTogether, activeEntry],
   );
+
+  // ── New errors ──────────────────────────────────────────────────────
+
+  const errorAlerts = useErrorAlerts(ctx, resourceId, entries);
+  const { alerts, onLines: alertLines, onInitialDone: alertInitialDone } = errorAlerts;
+  // Logs that are not shown are read beside the one that is; an older host reads only one at a time.
+  const readBeside = useMemo(
+    () => (canStream ? streamable.filter((e) => alerts[e.id] && !followed.includes(e)) : []),
+    [canStream, streamable, alerts, followed],
+  );
+  useKeepPage(ctx, readBeside.length > 0 || followed.some((e) => alerts[e.id]));
 
   // ── Sidebar resize ──────────────────────────────────────────────────
 
@@ -498,6 +591,7 @@ export default function ResourceLogsPage() {
         setInitialDone(true);
         // Set threshold so only lines after initial load are "new"
         setNewLineThreshold(Date.now());
+        for (const entry of followed) alertInitialDone(entry.id);
       }
       return;
     }
@@ -510,10 +604,13 @@ export default function ResourceLogsPage() {
     bufferRef.current = waiting.slice(batch.length);
 
     setLines((prev) => addLines(prev, batch, MAX_LINES, showAll));
+    for (const entry of followed) {
+      alertLines(entry.id, showAll ? batch.filter((l) => l.sourceId === entry.id) : batch, arrived === null);
+    }
 
     // Mark new lines for highlight
     setNewLineThreshold(Date.now());
-  }, [showAll]);
+  }, [showAll, followed, alertLines, alertInitialDone]);
 
   // ── Load entries from resource configJson ─────────────────────────────
 
@@ -555,6 +652,7 @@ export default function ResourceLogsPage() {
           }
 
           setEntries(loadedEntries);
+          setSearches(readSearches(config.searches));
           if (loadedEntries.length > 0) {
             setActiveEntryId((prev) => prev || loadedEntries[0].id);
           }
@@ -590,6 +688,8 @@ export default function ResourceLogsPage() {
     setExpandedLines(new Set());
     setInitialDone(false);
     initialDoneRef.current = false;
+    // Until the new log is opened the timer still runs for the old one, which was read to its end.
+    allSentRef.current = false;
     setTailing(true);
     setNewLineThreshold(0);
   }, [activeEntryId]);
@@ -603,7 +703,7 @@ export default function ResourceLogsPage() {
 
     const updated = currentEntries.filter((e) => e.id !== entryId);
     try {
-      await ctx.sdk.resources!.update(resourceId, { configJson: JSON.stringify({ entries: updated }) });
+      await updateConfig(ctx, resourceId, () => ({ entries: updated }));
 
       if (entry.source === "api" && entry.authType && entry.authType !== "none") {
         await ctx.sdk.logFiles?.deleteSecret(entry.id).catch(() => {});
@@ -623,6 +723,8 @@ export default function ResourceLogsPage() {
         console.warn("[logs] activity.log emit failed:", e);
       }
 
+      errorAlerts.turnOff(entryId);
+      setBookmarks((prev) => prev.filter((b) => b.entryId !== entryId));
       setEntries(updated);
       setActiveEntryId((prev) => {
         if (prev === entryId) {
@@ -637,31 +739,140 @@ export default function ResourceLogsPage() {
     } catch (err) {
       console.error("[logs] Failed to remove entry:", err);
     }
-  }, [ctx, resourceId]);
+  }, [ctx, resourceId, errorAlerts, setBookmarks]);
+
+  // ── Saved searches ──────────────────────────────────────────────────
+
+  const toast = useToast();
+  const conditions = useMemo<SearchConditions>(
+    () => ({ search, levels: enabledLevelsList as Level[], from: timestampFrom, to: timestampTo, exclude: excludePattern }),
+    [search, enabledLevelsList, timestampFrom, timestampTo, excludePattern],
+  );
+  const activeSearch = useMemo(() => searches.find((s) => sameConditions(s, conditions)) ?? null, [searches, conditions]);
+
+  const applyConditions = useCallback((next: SearchConditions) => {
+    setSearch(next.search);
+    setEnabledLevelsList([...next.levels]);
+    setTimestampFrom(next.from);
+    setTimestampTo(next.to);
+    setExcludePattern(next.exclude);
+  }, [setSearch, setEnabledLevelsList, setTimestampFrom, setTimestampTo, setExcludePattern]);
+
+  const changeSearches = useCallback(async (change: (list: SavedSearch[]) => SavedSearch[]) => {
+    setSearches(change);
+    try {
+      // Changed as stored now: another window or device may have saved one meanwhile.
+      await updateConfig(ctx, resourceId, (config) => ({ searches: change(readSearches(config.searches)) }));
+    } catch (err) {
+      toast({ title: "Could not save the search", message: String(err), severity: "error" });
+      loadEntries();
+    }
+  }, [ctx, resourceId, toast, loadEntries]);
+
+  // ── Bookmarks ───────────────────────────────────────────────────────
+
+  const keyOfLine = useCallback(
+    (log: LogLine) => bookmarkKey(log, entriesRef.current.find((e) => e.id === log.sourceId)?.source ?? "local"),
+    [],
+  );
+  const bookmarkedKeys = useMemo(() => new Set(bookmarks.map((b) => b.key)), [bookmarks]);
+  const removeBookmark = useCallback(
+    (key: string) => setBookmarks((prev) => prev.filter((b) => b.key !== key)),
+    [setBookmarks],
+  );
+  const toggleBookmark = useCallback((log: LogLine) => {
+    const key = keyOfLine(log);
+    const source = entriesRef.current.find((e) => e.id === log.sourceId)?.source ?? "local";
+    setBookmarks((prev) =>
+      prev.some((b) => b.key === key) ? prev.filter((b) => b.key !== key) : [makeBookmark(log, source), ...prev].slice(0, MAX_BOOKMARKS),
+    );
+  }, [keyOfLine, setBookmarks]);
+
+  /** The bookmark being opened; its log may still have to be read. */
+  const [seeking, setSeeking] = useState<Bookmark | null>(null);
+
+  /** Leaves everything that could keep a line of this log from being shown. */
+  const openLog = useCallback((entryId: string, nextView: "lines" | "groups") => {
+    if (!showAll || !streamable.some((e) => e.id === entryId)) handleEntrySelect(entryId);
+    applyConditions(NO_CONDITIONS);
+    setTimeRange(null);
+    setOpenGroup(null);
+    setView(nextView);
+    setTailing(nextView === "groups");
+  }, [showAll, streamable, handleEntrySelect, applyConditions, setView, setTailing]);
+
+  const openBookmark = useCallback((key: string) => {
+    const bookmark = bookmarks.find((b) => b.key === key);
+    if (!bookmark) return;
+    openLog(bookmark.entryId, "lines");
+    setSeeking(bookmark);
+  }, [bookmarks, openLog]);
+
+  // ── New errors: turning on and off, and the link of a notification ──
+
+  const toggleWatched = useCallback(async (entryId: string) => {
+    if (alerts[entryId]) {
+      errorAlerts.turnOff(entryId);
+      return;
+    }
+    try {
+      await errorAlerts.turnOn(entryId, () => linesRef.current, () => initialDoneRef.current);
+    } catch (err) {
+      toast({
+        title: "Notifications are off for Logs",
+        message: `Allow notifications in the permissions of Logs, then try again. (${err instanceof Error ? err.message : String(err)})`,
+        severity: "error",
+      });
+    }
+  }, [alerts, errorAlerts, toast]);
+
+  useLinkedLog(ctx, resourceId, !loadingEntries, (entryId) => {
+    if (entries.some((e) => e.id === entryId)) openLog(entryId, "groups");
+  });
 
   // ── Sources in the host's left sidebar ──────────────────────────────
+
+  const watched = useMemo(
+    () => Object.fromEntries(Object.entries(alerts).map(([id, log]) => [id, unseenCount(log)])),
+    [alerts],
+  );
 
   const sidebarModel = useMemo(
     () =>
       resourceId
-        ? buildLogsSidebarModel({ entries, loading: loadingEntries, activeEntryId, isWordPress, allLogs: canShowAll })
+        ? buildLogsSidebarModel({ entries, loading: loadingEntries, activeEntryId, isWordPress, allLogs: canShowAll,
+            watched, searches, activeSearchId: activeSearch?.id ?? null, bookmarks, closedSections })
         : null,
-    [resourceId, entries, loadingEntries, activeEntryId, isWordPress, canShowAll],
+    [resourceId, entries, loadingEntries, activeEntryId, isWordPress, canShowAll, watched, searches, activeSearch, bookmarks, closedSections],
   );
+
+  const sidebarHandlers: LogsSidebarHandlers = {
+    select: handleEntrySelect,
+    add: () => setShowAddModal(true),
+    remove: (id) => void handleRemoveEntry(id),
+    isWatched: (id) => (streamable.some((e) => e.id === id) ? Boolean(alerts[id]) : null),
+    toggleWatched: (id) => void toggleWatched(id),
+    // The one in use, chosen again, shows everything.
+    applySearch: (id) => applyConditions(id === activeSearch?.id ? NO_CONDITIONS : searches.find((s) => s.id === id) ?? NO_CONDITIONS),
+    updateSearch: (id) =>
+      hasConditions(conditions) && !activeSearch
+        ? () => void changeSearches((list) => list.map((s) => (s.id === id ? { ...s, ...conditions } : s)))
+        : null,
+    renameSearch: (id) => setNaming({ rename: searches.find((s) => s.id === id) }),
+    removeSearch: (id) => void changeSearches((list) => list.filter((s) => s.id !== id)),
+    openBookmark,
+    copyBookmark: (key) => {
+      const bookmark = bookmarks.find((b) => b.key === key);
+      if (bookmark) void navigator.clipboard.writeText(bookmark.line);
+    },
+    removeBookmark,
+    toggleSection: (id, closed) => setClosedSections((prev) => [...prev.filter((s) => s !== id), ...(closed ? [id] : [])]),
+  };
 
   const { hostSidebar } = useSidebarHost({
     ctx,
     model: sidebarModel,
-    onAction: (action, host) =>
-      dispatchLogsSidebarAction(
-        action,
-        {
-          select: handleEntrySelect,
-          add: () => setShowAddModal(true),
-          remove: (id) => void handleRemoveEntry(id),
-        },
-        host,
-      ),
+    onAction: (action, host) => dispatchLogsSidebarAction(action, sidebarHandlers, host),
   });
 
   // ── Start/stop log stream + listeners (local + API only) ─────────────
@@ -675,7 +886,8 @@ export default function ResourceLogsPage() {
     placesRef.current = new Map();
     initialDoneRef.current = false;
     allSentRef.current = false;
-    if (showAll) setLines([]);
+    // The log is read from its start again.
+    setLines([]);
 
     const allSent = () => {
       if (!cancelled) allSentRef.current = true;
@@ -683,44 +895,50 @@ export default function ResourceLogsPage() {
     let waitingFor = followed.length;
     let initialTimer: ReturnType<typeof setTimeout> | null = null;
     const stops: Array<() => void> = [];
+    let ended = false;
+    const end = () => {
+      ended = true;
+      for (const stop of stops) stop();
+    };
+    // A host with one stream sends a log to its end even when another was asked for, and its lines do
+    // not say which log they are from: the next one is opened when the last has been sent and closed.
+    const before = canStream ? Promise.resolve() : closingRef.current;
+    let asked = false;
+    let sent = () => {};
+    const wholeLog = new Promise<void>((resolve) => { sent = resolve; });
 
     for (const entry of followed) {
-      const source =
-        entry.source === "local"
-          ? { filePath: entry.filePath }
-          : {
-              apiUrl: entry.url,
-              apiAuthType: entry.authType || "none",
-              apiHeaderName: entry.headerName,
-              apiPollIntervalSec: entry.pollIntervalSec,
-              apiEntryId: entry.id,
-            };
+      const once = !canStream && entry.source === "local" ? createLineGate() : null;
       const from = showAll ? { sourceId: entry.id, sourceLabel: entry.label } : { sourceId: entry.id };
       // Core's log stream for this Resource (ctx.sdk.logFiles, scope logs:read).
-      logFiles
-        .follow(
-          canStream ? { ...source, streamId: entry.id } : source,
+      const open = () =>
+        logFiles.follow(
+          streamSource(entry, canStream),
           (payload) => {
             if (cancelled) return;
             for (const line of (Array.isArray(payload) ? payload : [payload]) as RawLogLine[]) {
-              bufferRef.current.push({ ...line, ...from });
+              if (!once || once(line)) bufferRef.current.push({ ...line, ...from });
             }
           },
           () => {
+            sent();
             waitingFor -= 1;
             if (waitingFor === 0) allSent();
             // A log that cannot be read never reports; the others do not wait for it.
             else initialTimer ??= setTimeout(allSent, 1500);
           },
-        )
-        .then((stop) => {
-          if (cancelled) stop();
-          else {
-            stops.push(stop);
-            setConnected(true);
-          }
+        );
+      before
+        .then(async () => {
+          if (cancelled) return;
+          asked = true;
+          const stop = await open();
+          if (ended) stop();
+          else stops.push(stop);
+          if (!cancelled) setConnected(true);
         })
         .catch((err) => {
+          sent();
           console.error("[logs] Failed to start stream:", err);
         });
     }
@@ -735,8 +953,16 @@ export default function ResourceLogsPage() {
         flushTimerRef.current = null;
       }
       bufferRef.current = [];
-      if (!canStream) void logFiles.stop().catch(() => {});
-      for (const stop of stops) stop();
+      if (canStream) end();
+      else {
+        closingRef.current = (async () => {
+          await before;
+          if (!asked) return;
+          await Promise.race([wholeLog, new Promise((resolve) => setTimeout(resolve, CLOSE_WAIT_MS))]);
+          end();
+          await logFiles.stop().catch(() => {});
+        })();
+      }
       setConnected(false);
       setInitialDone(false);
       initialDoneRef.current = false;
@@ -758,6 +984,7 @@ export default function ResourceLogsPage() {
     let timer: ReturnType<typeof setInterval> | null = null;
 
     bufferRef.current = [];
+    setLines([]);
     initialDoneRef.current = false;
     setConnected(true);
 
@@ -777,7 +1004,7 @@ export default function ResourceLogsPage() {
 
         if (rawLines.length > lastLineCount || lastLineCount === 0) {
           const newRaw = lastLineCount === 0 ? rawLines : rawLines.slice(lastLineCount);
-          const parsed = newRaw.map((line, i) => parsePhpLogLine(line, lastLineCount + i + 1));
+          const parsed = newRaw.map((line, i) => ({ ...parsePhpLogLine(line, lastLineCount + i + 1), sourceId: activeEntry.id }));
           bufferRef.current.push(...parsed);
           lastLineCount = rawLines.length;
 
@@ -854,7 +1081,6 @@ export default function ResourceLogsPage() {
 
   // ── Copy for agent ───────────────────────────────────────────────────
 
-  const toast = useToast();
   const linesRef = useRef(lines);
   linesRef.current = lines;
   const matchingRef = useRef<LogLine[]>([]);
@@ -927,7 +1153,14 @@ export default function ResourceLogsPage() {
       },
     );
 
-    items.push({ label: "Copy for Agent", icon: Bot, onAction: () => copyLine(log) });
+    items.push(
+      { label: "Copy for Agent", icon: Bot, onAction: () => copyLine(log) },
+      {
+        label: bookmarkedKeys.has(keyOfLine(log)) ? "Remove Bookmark" : "Bookmark",
+        icon: BookmarkIcon,
+        onAction: () => toggleBookmark(log),
+      },
+    );
 
     if (log.isJson) {
       items.push({
@@ -958,7 +1191,7 @@ export default function ResourceLogsPage() {
     );
 
     setCtxMenu({ x: e.clientX, y: e.clientY, items });
-  }, [setEnabledLevelsList, copyLine]);
+  }, [setEnabledLevelsList, copyLine, bookmarkedKeys, keyOfLine, toggleBookmark]);
 
   // ── Filtered lines ──────────────────────────────────────────────────
 
@@ -1041,7 +1274,42 @@ export default function ResourceLogsPage() {
 
   const showGroups = view === "groups" && !openGroup;
   const timeline = useMemo(() => buildTimeline(filteredLines), [filteredLines]);
-  const groups = useLogGroups(matchingLines, showGroups);
+  const allGroups = useLogGroups(matchingLines, showGroups);
+  const stateOf = useCallback(
+    (group: LogGroup): KindState | undefined =>
+      isErrorLevel(group.level) ? alerts[group.sourceId ?? ""]?.kinds[kindId(group.key)]?.state : undefined,
+    [alerts],
+  );
+  // New errors first, what the person is done with after the other errors.
+  const groups = useMemo(() => {
+    if (!allGroups) return null;
+    const place = (group: LogGroup) => {
+      const state = stateOf(group);
+      if (state === "new" || state === "again") return 0;
+      if (state === "resolved" || state === "muted") return 2;
+      return isErrorLevel(group.level) ? 1 : 3;
+    };
+    return allGroups.map((group) => ({ group, at: place(group) })).sort((a, b) => a.at - b.at).map(({ group }) => group);
+  }, [allGroups, stateOf]);
+
+  const kindMenu = useCallback((group: LogGroup): ContextMenuItem[] => {
+    const entryId = group.sourceId ?? "";
+    const log = alerts[entryId];
+    if (!log || !isErrorLevel(group.level)) return [];
+    const id = kindId(group.key);
+    const state = stateOf(group);
+    return [
+      state === "resolved"
+        ? { label: "Mark as Not Resolved", icon: Check, onAction: () => errorAlerts.mark(entryId, id, "known") }
+        : { label: "Mark as Resolved", icon: Check, onAction: () => errorAlerts.mark(entryId, id, "resolved") },
+      state === "muted"
+        ? { label: "Unmute", icon: Bell, onAction: () => errorAlerts.mark(entryId, id, "known") }
+        : { label: "Mute", icon: BellOff, onAction: () => errorAlerts.mark(entryId, id, "muted") },
+      ...(unseenCount(log) > 0
+        ? [{ label: "Mark All New Errors as Seen", onAction: () => errorAlerts.seeAll(entryId) }]
+        : []),
+    ];
+  }, [alerts, errorAlerts, stateOf]);
   const hasErrors = useMemo(() => filteredLines.some((l) => isErrorLevel(l.level)), [filteredLines]);
 
   const levelCounts = useMemo(() => {
@@ -1150,14 +1418,7 @@ export default function ResourceLogsPage() {
     atFocusedRef.current = false;
   };
 
-  const goToError = useCallback((step: 1 | -1) => {
-    const range = virtualizer.range;
-    const focused = focusedLine === null ? -1 : filteredLines.findIndex((l) => l.id === focusedLine);
-    const start = atFocusedRef.current && focused >= 0
-      ? focused
-      : step === 1 ? (range?.startIndex ?? 0) - 1 : (range?.endIndex ?? 0) + 1;
-    const index = findFrom(filteredLines.length, start, step, (i) => isErrorLevel(filteredLines[i]!.level));
-    if (index < 0) return;
+  const showLine = useCallback((index: number) => {
     setTailing(false);
     setFocusedLine(filteredLines[index]!.id);
     atFocusedRef.current = true;
@@ -1171,10 +1432,29 @@ export default function ResourceLogsPage() {
       }, 50);
     };
     aim(8);
-  }, [filteredLines, focusedLine, setTailing, virtualizer]);
+  }, [filteredLines, setTailing, virtualizer]);
+
+  const goToError = useCallback((step: 1 | -1) => {
+    const range = virtualizer.range;
+    const focused = focusedLine === null ? -1 : filteredLines.findIndex((l) => l.id === focusedLine);
+    const start = atFocusedRef.current && focused >= 0
+      ? focused
+      : step === 1 ? (range?.startIndex ?? 0) - 1 : (range?.endIndex ?? 0) + 1;
+    const index = findFrom(filteredLines.length, start, step, (i) => isErrorLevel(filteredLines[i]!.level));
+    if (index >= 0) showLine(index);
+  }, [filteredLines, focusedLine, showLine, virtualizer]);
+
+  // The bookmarked line, once its log has been read.
+  useEffect(() => {
+    if (!seeking || !initialDone) return;
+    const index = filteredLines.findIndex((l) => l.sourceId === seeking.entryId && keyOfLine(l) === seeking.key);
+    setSeeking(null);
+    if (index >= 0) showLine(index);
+    else toast({ title: "This line is no longer in the log", message: seeking.line.slice(0, 300), severity: "info" });
+  }, [seeking, initialDone, filteredLines, keyOfLine, showLine, toast]);
 
   useEffect(() => {
-    if (showGroups || showAddModal) return;
+    if (showGroups || showAddModal || naming) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code !== "KeyE" || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
       if ((e.target as Element | null)?.closest?.("input, textarea, [contenteditable]")) return;
@@ -1183,7 +1463,7 @@ export default function ResourceLogsPage() {
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [goToError, showGroups, showAddModal]);
+  }, [goToError, showGroups, showAddModal, naming]);
 
   // ── Render ───────────────────────────────────────────────────────────
 
@@ -1298,6 +1578,37 @@ export default function ResourceLogsPage() {
                     </div>
                   );
                 })}
+                {searches.length > 0 && (
+                  <>
+                    <div className="page-resource-logs__sidebar-section px-2 pt-2 pb-0.5 font-medium opacity-80">Saved searches</div>
+                    {searches.map((saved) => (
+                      <SidebarRow
+                        key={saved.id}
+                        label={saved.name}
+                        icon={Search}
+                        active={saved.id === activeSearch?.id}
+                        removeLabel={`Delete ${saved.name}`}
+                        onSelect={() => sidebarHandlers.applySearch(saved.id)}
+                        onRemove={() => sidebarHandlers.removeSearch(saved.id)}
+                      />
+                    ))}
+                  </>
+                )}
+                {bookmarks.length > 0 && (
+                  <>
+                    <div className="page-resource-logs__sidebar-section px-2 pt-2 pb-0.5 font-medium opacity-80">Bookmarks</div>
+                    {bookmarks.map((bookmark) => (
+                      <SidebarRow
+                        key={bookmark.key}
+                        label={bookmark.message || bookmark.line}
+                        icon={BookmarkIcon}
+                        removeLabel="Remove bookmark"
+                        onSelect={() => openBookmark(bookmark.key)}
+                        onRemove={() => removeBookmark(bookmark.key)}
+                      />
+                    ))}
+                  </>
+                )}
                 </>
               )}
             </div>
@@ -1346,6 +1657,18 @@ export default function ResourceLogsPage() {
                 <span className="page-resource-logs__match-count shrink-0 tabular-nums opacity-70">
                   {filteredLines.length.toLocaleString()} of {lines.length.toLocaleString()}
                 </span>
+              )}
+              {hasConditions(conditions) && !activeSearch && (
+                <button
+                  type="button"
+                  onClick={() => setNaming({})}
+                  title="Save this search"
+                  aria-label="Save this search"
+                  className="page-resource-logs__search-save inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 cursor-pointer hover:bg-foreground/[0.06]"
+                >
+                  <Star size={13} />
+                  <span className="hidden @2xl:inline">Save</span>
+                </button>
               )}
               {search && (
                 <button
@@ -1438,6 +1761,26 @@ export default function ResourceLogsPage() {
               />
             </div>
 
+            {/* New errors of the open log; with all logs open, each log's menu in the sidebar has it */}
+            {!showAll && followed[0] && (
+              <button
+                type="button"
+                onClick={() => void toggleWatched(followed[0]!.id)}
+                title={
+                  alerts[followed[0].id]
+                    ? "Stop notifying me of new errors"
+                    : `Notify me of new errors in this log while ${canStream ? "Logs" : "it"} is open`
+                }
+                aria-label="Notify me of new errors"
+                aria-pressed={Boolean(alerts[followed[0].id])}
+                className={`page-resource-logs__alerts-btn flex h-6 shrink-0 items-center rounded-md px-1.5 cursor-pointer ${
+                  alerts[followed[0].id] ? "bg-primary/10 text-primary" : "hover:bg-foreground/[0.06]"
+                }`}
+              >
+                <Bell size={14} className={alerts[followed[0].id] ? "fill-current" : ""} />
+              </button>
+            )}
+
             {/* One control: "Live" while following, otherwise the way back to the newest line */}
             <button
               type="button"
@@ -1499,15 +1842,22 @@ export default function ResourceLogsPage() {
                 </span>
               )}
               {openGroup && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => copyGroup(openGroup)}
-                  className="page-resource-logs__copy-for-agent ml-auto shrink-0"
-                >
-                  <Bot size={13} />
-                  Copy for agent
-                </Button>
+                <span className="page-resource-logs__scope-actions ml-auto flex shrink-0 items-center gap-1.5">
+                  {kindMenu(openGroup).slice(0, 2).map((item) => (
+                    <Button key={item.label} variant="outline" size="sm" onClick={item.onAction} className="page-resource-logs__kind-action">
+                      {item.label}
+                    </Button>
+                  ))}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => copyGroup(openGroup)}
+                    className="page-resource-logs__copy-for-agent"
+                  >
+                    <Bot size={13} />
+                    Copy for agent
+                  </Button>
+                </span>
               )}
             </div>
           )}
@@ -1518,12 +1868,16 @@ export default function ResourceLogsPage() {
             <div className="page-resource-logs__groups-scroll absolute inset-0 z-10 overflow-y-auto bg-background">
               <LogGroups
                 groups={groups}
+                markOf={stateOf}
                 onContextMenu={(e, group) => {
                   e.preventDefault();
                   setCtxMenu({
                     x: e.clientX,
                     y: e.clientY,
-                    items: [{ label: "Copy for Agent", icon: Bot, onAction: () => copyGroup(group) }],
+                    items: [
+                      { label: "Copy for Agent", icon: Bot, onAction: () => copyGroup(group) },
+                      ...kindMenu(group),
+                    ],
                   });
                 }}
                 range={timeline && { from: timeline[0]!.from, to: timeline[timeline.length - 1]!.to }}
@@ -1531,6 +1885,9 @@ export default function ResourceLogsPage() {
                 onOpen={(group) => {
                   setTailing(false);
                   setOpenGroup(group);
+                  const entryId = group.sourceId ?? "";
+                  const kind = kindId(group.key);
+                  if (isUnseen(alerts[entryId]?.kinds[kind])) errorAlerts.mark(entryId, kind, "known");
                 }}
               />
             </div>
@@ -1576,6 +1933,8 @@ export default function ResourceLogsPage() {
                         expanded={expandedLines.has(log.id)}
                         isNew={isNew}
                         isFocused={log.id === focusedLine}
+                        isBookmarked={bookmarkedKeys.size > 0 && bookmarkedKeys.has(keyOfLine(log))}
+                        onToggleBookmark={() => toggleBookmark(log)}
                         onToggleExpand={() => toggleExpanded(log.id)}
                         onCopyForAgent={() => copyLine(log)}
                         onContextMenu={(e) => handleRowContextMenu(e, log)}
@@ -1614,6 +1973,26 @@ export default function ResourceLogsPage() {
 
       {/* Context menu */}
       <ContextMenu state={ctxMenu} onClose={() => setCtxMenu(null)} />
+
+      {readBeside.map((entry) => (
+        <ErrorWatch key={entry.id} entry={entry} onLines={alertLines} onInitialDone={alertInitialDone} />
+      ))}
+
+      {naming && (
+        <SearchNameModal
+          title={naming.rename ? "Rename search" : "Save search"}
+          initialName={naming.rename?.name ?? describeConditions(conditions)}
+          onClose={() => setNaming(null)}
+          onSave={(name) => {
+            const renamed = naming.rename;
+            const added: SavedSearch = { id: crypto.randomUUID(), name, ...conditions };
+            void changeSearches((list) =>
+              renamed ? list.map((s) => (s.id === renamed.id ? { ...s, name } : s)) : [...list, added],
+            );
+            setNaming(null);
+          }}
+        />
+      )}
 
       <AddLogEntryModal
         open={showAddModal}
