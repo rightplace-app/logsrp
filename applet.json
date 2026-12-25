@@ -266,8 +266,8 @@
   "skills": [
     {
       "id": "append-log-entry",
-      "title": "Append Log Entry",
-      "description": "Add a new entry to a logs resource — pointing the resource at a local log file, an HTTP/API endpoint, or a remote WordPress error log via the wired plugin.",
+      "title": "Start watching a new log file",
+      "description": "Adds a log source to Logs: a file on this computer, a web address or a WordPress site's error log. Use for \"watch this log file too\", \"add my WordPress error log\", \"find the logs on this machine\".",
       "path": "skills/append-log-entry.md",
       "requires": [
         {
@@ -277,8 +277,8 @@
     },
     {
       "id": "browse-log-history",
-      "title": "Browse Log History",
-      "description": "Inspect the entries inside a logs resource without streaming live tail. Use when the user wants a snapshot of \"what's being watched\", not the lines themselves.",
+      "title": "See which logs are being watched",
+      "description": "Lists the log sources already set up in Logs, not the log lines themselves. Use for \"what logs am I tracking\", \"list the log sources here\", \"where does this error log come from\".",
       "path": "skills/browse-log-history.md",
       "requires": []
     }
